@@ -19,7 +19,7 @@ func projectFile(t *testing.T, parts ...string) string {
 	return filepath.Join(append([]string{root}, parts...)...)
 }
 
-func TestInstallScriptValidatesV163SingleArchitecturePackage(t *testing.T) {
+func TestInstallScriptValidatesV164SingleArchitecturePackage(t *testing.T) {
 	data, err := os.ReadFile(projectFile(t, "scripts", "install.sh"))
 	if err != nil {
 		t.Fatal(err)
@@ -31,7 +31,7 @@ func TestInstallScriptValidatesV163SingleArchitecturePackage(t *testing.T) {
 		`$PACKAGE_ROOT/configs/gstop.cfg`,
 		`$PACKAGE_ROOT/VERSION`,
 		`$PACKAGE_ROOT/SHA256SUMS`,
-		`gstop v1.6.3`,
+		`gstop v1.6.4`,
 		`安装包版本/目录结构不匹配`,
 		`sha256sum -c SHA256SUMS`,
 		`shasum -a 256 -c SHA256SUMS`,
@@ -59,6 +59,9 @@ func TestRunScriptUsesOnlyPackagedBinDirectory(t *testing.T) {
 	script := string(data)
 	if !strings.Contains(script, `$PACKAGE_ROOT/bin/gstop`) {
 		t.Fatal("run.sh does not resolve bin/gstop")
+	}
+	if !strings.Contains(script, "v1.6.4 package") {
+		t.Fatal("run.sh does not identify the v1.6.4 package")
 	}
 	for _, obsolete := range []string{`linux-arm64/gstop`, `linux-x86_64/gstop`} {
 		if strings.Contains(script, obsolete) {

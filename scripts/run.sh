@@ -1,5 +1,5 @@
 #!/bin/bash
-# Launch gstop from a validated single-architecture v1.6.1 package. Resolve
+# Launch gstop from a validated single-architecture v1.6.4 package. Resolve
 # symlinks first so ~/.local/bin/gstop still finds the package root.
 set -euo pipefail
 

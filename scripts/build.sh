@@ -5,12 +5,12 @@
 # the openGauss Go driver is pure Go.
 set -euo pipefail
 
-VERSION="${1:-v1.6.3}"
+VERSION="${1:-v1.6.4}"
 DATE="$(date +%Y%m%d)"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-stage="$(mktemp -d "$ROOT/.gstop-build.XXXXXX")"
+stage="$(mktemp -d)"
 cleanup() {
     rm -rf -- "$stage"
 }

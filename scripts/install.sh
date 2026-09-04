@@ -1,5 +1,5 @@
 #!/bin/bash
-# Install the complete gstop v1.6.3 single-architecture package for the current
+# Install the complete gstop v1.6.4 single-architecture package for the current
 # user. Validate the package before creating any links or modifying shell files.
 set -euo pipefail
 
@@ -18,7 +18,7 @@ VERSION_FILE="$PACKAGE_ROOT/VERSION"
 CHECKSUM_FILE="$PACKAGE_ROOT/SHA256SUMS"
 
 fail_layout() {
-    echo "安装包版本/目录结构不匹配，请重新解压 v1.6.3 完整包。" >&2
+    echo "安装包版本/目录结构不匹配，请重新解压 v1.6.4 完整包。" >&2
     echo "包根目录: $PACKAGE_ROOT" >&2
     echo "问题: $1" >&2
     exit 1
@@ -38,8 +38,8 @@ require_file "$GSTOP_CONFIG"
 require_file "$VERSION_FILE"
 require_file "$CHECKSUM_FILE"
 
-if ! grep -Fqx "gstop v1.6.3" "$VERSION_FILE"; then
-    fail_layout "VERSION 未声明 gstop v1.6.3: $VERSION_FILE"
+if ! grep -Fqx "gstop v1.6.4" "$VERSION_FILE"; then
+    fail_layout "VERSION 未声明 gstop v1.6.4: $VERSION_FILE"
 fi
 
 if command -v sha256sum >/dev/null 2>&1; then

@@ -45,12 +45,15 @@ type DB struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu           sync.Mutex
-	pool         *sql.DB
-	healthy      bool
-	lastAttempt  time.Time
-	kind         dbcompat.Kind
-	kindDetected bool
+	mu                  sync.Mutex
+	viewProfileMu       sync.Mutex
+	pool                *sql.DB
+	healthy             bool
+	lastAttempt         time.Time
+	kind                dbcompat.Kind
+	kindDetected        bool
+	viewProfile         dbcompat.ViewProfile
+	viewProfileDetected bool
 }
 
 // New builds a DB bound to cfg. The underlying pool is created lazily on first
@@ -141,6 +144,14 @@ func (d *DB) Kind() dbcompat.Kind {
 	return d.kind
 }
 
+// ViewProfile returns the immutable local-view compatibility bindings found on
+// the connected database. It is empty until discovery succeeds.
+func (d *DB) ViewProfile() dbcompat.ViewProfile {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.viewProfile
+}
+
 // detectKind classifies the server from version() once, retrying on failure. It
 // must be called without holding d.mu.
 func (d *DB) detectKind(ctx context.Context, pool *sql.DB) {
@@ -200,6 +211,12 @@ func (d *DB) doQuery(parent context.Context, query string) []Row {
 		return nil
 	}
 	d.detectKind(ctx, pool)
+	d.ensureViewCompatibility(ctx, pool)
+	d.mu.Lock()
+	if d.viewProfileDetected {
+		query = d.viewProfile.Rewrite(query)
+	}
+	d.mu.Unlock()
 
 	rows, err := pool.QueryContext(ctx, query)
 	if err != nil {

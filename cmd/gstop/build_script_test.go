@@ -20,6 +20,7 @@ func TestBuildScriptUsesRunnablePackageLayout(t *testing.T) {
 	}
 	script := string(data)
 	for _, required := range []string{
+		`VERSION="${1:-v1.6.4}"`,
 		`"$out/bin"`,
 		`"$out/scripts"`,
 		`-o "$out/bin/gstop"`,
@@ -43,5 +44,19 @@ func TestBuildScriptUsesRunnablePackageLayout(t *testing.T) {
 		if strings.Contains(script, obsolete) {
 			t.Errorf("build.sh still contains flat-layout fragment %q", obsolete)
 		}
+	}
+}
+
+func TestBuildScriptStagesOutsideGitWorktree(t *testing.T) {
+	data, err := os.ReadFile(projectFile(t, "scripts", "build.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(data)
+	if !strings.Contains(script, `stage="$(mktemp -d)"`) {
+		t.Fatal("build.sh must stage outside the Git worktree so embedded VCS metadata stays clean")
+	}
+	if strings.Contains(script, `mktemp -d "$ROOT/`) {
+		t.Fatal("build.sh still creates an untracked staging directory inside the Git worktree")
 	}
 }

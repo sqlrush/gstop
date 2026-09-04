@@ -1,6 +1,6 @@
 # gstop (Go)
 
-当前版本：**gstop v1.6.3 / gsbench v1.1.8**
+当前版本：**gstop v1.6.4 / gsbench v1.1.8**
 
 GaussDB / openGauss 实时监控与应急诊断终端工具 —— 原 Python 工具
 [gausstop](https://gitee.com/sqlrush/gausstop)（`gstop_ABC_1.4` 分支，作者：吴海存）的
@@ -40,15 +40,30 @@ Go 语言忠实重构。相当于数据库版的 `top`：一屏看清数据库�
 - **GaussDB 查询严格沿用 gstop_ABC_1.4 分支的原版**（生产验证过），是默认与权威形态
 - **openGauss 差异点自动切换到兼容变体**——见 `internal/dbcompat`
 
-在 openGauss Lite 5.0.3 上逐条审计了工具跑的 30 条查询，**仅 2 处需要适配**（其余全部通用）：
+除产品级 SQL 语义差异外，gstop v1.6.4 会在首次连接成功后只读检查系统目录，对本地性能视图
+做“对象存在 + SELECT 权限 + 必需字段”校验。原有 `GS_*` 视图始终优先；原视图不可用时，
+自动选择字段等价的 `DBE_PERF`、`PV_*` 或 `PG_*` 本地视图。该机制不判断分布式拓扑，
+不使用 `GLOBAL_*` / `SUMMARY_*`，不改变当前节点的指标口径和界面。
+
+产品级 SQL 差异如下：
 
 | 差异 | GaussDB | openGauss | 处理 |
 |---|---|---|---|
 | 会话查询 BLOCKER 的 CASE 类型 | `ELSE (SELECT pid ...)` | openGauss 强制 CASE 分支同型 → `pid::text` | 按类型自动选变体 |
 | 运行时执行计划 | `gs_get_explain(pid)`（运行线程实时计划） | 无此函数 | og 优先历史计划；gsbench SQL 可回退到场景预检缓存，其他安全 SQL 再用普通 `EXPLAIN` 估算 |
 
-其余（`dbe_perf.*`、`GS_INSTANCE_TIME`、`pv_*_memory`、`pg_thread_wait_status`、`pg_lock_status`
-等）两边通用，直连即可。新差异只需在 `internal/dbcompat` 增加变体。
+本地视图兼容范围如下：
+
+| 逻辑数据源 | 原视图（优先） | 等价候选 |
+|---|---|---|
+| 实例时间 | `GS_INSTANCE_TIME` | `DBE_PERF.INSTANCE_TIME`、`PV_INSTANCE_TIME` |
+| 实例总内存 | `GS_TOTAL_MEMORY_DETAIL` | `PV_TOTAL_MEMORY_DETAIL` |
+| 会话内存明细 | `GS_SESSION_MEMORY_DETAIL` | `DBE_PERF.SESSION_MEMORY_DETAIL`、`PV_SESSION_MEMORY_DETAIL` |
+| 共享内存明细 | `GS_SHARED_MEMORY_DETAIL` | `DBE_PERF.SHARED_MEMORY_DETAIL`、`PG_SHARED_MEMORY_DETAIL` |
+| 会话内存上下文 | `GS_SESSION_MEMORY_CONTEXT` | `PV_SESSION_MEMORY_CONTEXT` |
+| 线程内存上下文 | `GS_THREAD_MEMORY_CONTEXT` | `PV_THREAD_MEMORY_CONTEXT` |
+
+选择结果在进程内缓存；视图探测失败可重试且不会把共享数据库连接误判为断开。
 
 ## 与原版的差异
 
@@ -138,16 +153,16 @@ go build -o gsbench ./cmd/gsbench
 ./gsbench version
 
 # 交叉编译目标平台产物（静态二进制 + 配置 + 脚本打包）
-./scripts/build.sh v1.6.3
-#  -> dist/gstop_v1.6.3_linux_arm64_YYYYMMDD.tar.gz
-#  -> dist/gstop_v1.6.3_linux_amd64_YYYYMMDD.tar.gz
+./scripts/build.sh v1.6.4
+#  -> dist/gstop_v1.6.4_linux_arm64_YYYYMMDD.tar.gz
+#  -> dist/gstop_v1.6.4_linux_amd64_YYYYMMDD.tar.gz
 ```
 
 ## 安装与运行
 
 ```bash
 # 解包后
-./scripts/install.sh  # 先校验 v1.6.3 包布局和 SHA-256，再装到 ~/.local/bin
+./scripts/install.sh  # 先校验 v1.6.4 包布局和 SHA-256，再装到 ~/.local/bin
 gstop                 # 前台 TUI
 gstop -u dbadmin -p 12345 -i 5 -l 1   # 指定用户/端口/刷新/落盘间隔
 gstop -d              # 守护模式

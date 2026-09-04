@@ -48,7 +48,9 @@ const (
         FROM GS_SESSION_MEMORY_CONTEXT;
         `
 
-	memThreadQuery = `SELECT * FROM GS_THREAD_MEMORY_CONTEXT;`
+	memThreadQuery = `SELECT threadid, tid, thrdtype, contextname, level, parent,
+        totalsize, freesize, usedsize
+        FROM GS_THREAD_MEMORY_CONTEXT;`
 )
 
 // memPanel is one dashboard panel: a title plus a transposed table of columns

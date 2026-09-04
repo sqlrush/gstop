@@ -189,6 +189,7 @@ func newSerializationTestDB(t *testing.T, tracker *serializationTracker) *DB {
 	db.pool = pool
 	db.healthy = true
 	db.kindDetected = true
+	db.viewProfileDetected = true
 	db.mu.Unlock()
 	t.Cleanup(db.Close)
 	return db

@@ -25,7 +25,7 @@ import (
 	"gstop/internal/tui"
 )
 
-const version = "v1.6.3"
+const version = "v1.6.4"
 
 func main() {
 	if versionRequested(os.Args[1:]) {

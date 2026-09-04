@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,14 @@ func TestMemoryMonitorDefaultsToFiveSecondInterval(t *testing.T) {
 	m := NewMemoryMonitor(Deps{Cfg: config.FromMap(map[string]any{})})
 	if got := m.memInterval(); got != 5*time.Second {
 		t.Fatalf("memInterval() = %s, want 5s", got)
+	}
+}
+
+func TestThreadMemoryQueryPinsParserColumnOrder(t *testing.T) {
+	normalized := strings.Join(strings.Fields(memThreadQuery), " ")
+	want := "SELECT threadid, tid, thrdtype, contextname, level, parent, totalsize, freesize, usedsize FROM GS_THREAD_MEMORY_CONTEXT;"
+	if normalized != want {
+		t.Fatalf("thread-memory query column contract:\n got: %s\nwant: %s", normalized, want)
 	}
 }
 
