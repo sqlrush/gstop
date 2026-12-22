@@ -74,9 +74,7 @@ TARGET_LINK="$INSTALL_DIR/gstop"
 mkdir -p "$INSTALL_DIR"
 ln -sf "$SOURCE_SCRIPT" "$TARGET_LINK"
 
-echo "export PATH=$PATH:$INSTALL_DIR" >> ~/.bashrc
-export PATH="$PATH:$INSTALL_DIR"
-source ~/.bashrc
+printf '启动命令：%s\n' "$TARGET_LINK"
 chmod +x "${SOURCE_SCRIPT}"
 chmod +x "${GSTOP_MANAGE_SCRIPT}"
 
