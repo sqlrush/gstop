@@ -1,6 +1,6 @@
 #!/bin/bash
 # Install the complete gstop v1.6.6 single-architecture package for the current
-# user. Validate the package before creating any links or modifying shell files.
+# user. Validate the package before creating any links.
 set -euo pipefail
 
 SOURCE="${BASH_SOURCE[0]}"
@@ -70,9 +70,4 @@ if [[ -f "$SCRIPT_DIR/gstop-manage.sh" ]]; then
     chmod +x "$SCRIPT_DIR/gstop-manage.sh"
 fi
 
-if ! grep -q "$TARGET_DIR" "$HOME/.bashrc" 2>/dev/null; then
-    echo "export PATH=\$PATH:$TARGET_DIR" >> "$HOME/.bashrc"
-fi
-export PATH="$PATH:$TARGET_DIR"
-
-echo "Install finished. Start with: gstop"
+echo "Install finished. Start with $TARGET_DIR/gstop"
