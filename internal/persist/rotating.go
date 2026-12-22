@@ -2,6 +2,7 @@ package persist
 
 import (
 	"compress/gzip"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -50,14 +51,29 @@ func newRotatingWriter(dbInfo *model.DBInfo, baseDir string, maxBytes int64, bac
 }
 
 func (w *rotatingWriter) open() {
-	f, err := os.OpenFile(w.name, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		w.logger.Error("open data log %q failed: %v", w.name, err)
+	base := w.name
+	for suffix := 0; ; suffix++ {
+		candidate := base
+		if suffix > 0 {
+			ext := filepath.Ext(base)
+			candidate = fmt.Sprintf("%s.%d%s", strings.TrimSuffix(base, ext), suffix, ext)
+		}
+		if _, err := os.Stat(candidate + ".gz"); err == nil {
+			continue
+		} else if !os.IsNotExist(err) {
+			w.logger.Error("check data archive %q failed: %v", candidate, err)
+			return
+		}
+		f, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if os.IsExist(err) {
+			continue
+		}
+		if err != nil {
+			w.logger.Error("open data log %q failed: %v", candidate, err)
+			return
+		}
+		w.file, w.name, w.size = f, candidate, 0
 		return
-	}
-	w.file = f
-	if info, err := f.Stat(); err == nil {
-		w.size = info.Size()
 	}
 }
 
@@ -88,47 +104,83 @@ func (w *rotatingWriter) write(line string) {
 	if w.maxBytes > 0 && w.size+int64(len(entry)) > w.maxBytes {
 		w.rollover()
 	}
+	if w.file == nil {
+		return
+	}
 	if n, err := w.file.WriteString(entry); err == nil {
 		w.size += int64(n)
+	} else {
+		w.logger.Error("write data log %q failed: %v", w.name, err)
 	}
 }
 
 // rollover compresses the current file, prunes old backups, and opens a new file.
 func (w *rotatingWriter) rollover() {
 	if w.file != nil {
-		w.file.Close()
+		if err := w.file.Close(); err != nil {
+			w.logger.Error("close data log %q failed: %v", w.name, err)
+			w.file = nil
+			w.name = w.generateName()
+			w.open()
+			return
+		}
 		w.file = nil
 	}
 	if _, err := os.Stat(w.name); err == nil {
-		w.compress(w.name)
-		w.manageBackups()
+		if w.compress(w.name) {
+			w.manageBackups()
+		}
 	}
 	w.name = w.generateName()
 	w.size = 0
 	w.open()
 }
 
-// compress gzips filename to filename.gz and removes the original.
-func (w *rotatingWriter) compress(filename string) {
+// compress publishes only a completely written archive. Any read, write, close
+// or publication failure leaves the source intact.
+func (w *rotatingWriter) compress(filename string) bool {
 	in, err := os.Open(filename)
 	if err != nil {
 		w.logger.Error("Compress log_file failed: %v", err)
-		return
+		return false
 	}
 	defer in.Close()
 
-	out, err := os.Create(filename + ".gz")
+	out, err := os.CreateTemp(filepath.Dir(filename), "."+filepath.Base(filename)+"-*.gz.tmp")
 	if err != nil {
 		w.logger.Error("Compress log_file failed: %v", err)
-		return
+		return false
 	}
+	defer os.Remove(out.Name())
+	defer out.Close()
 	gz := gzip.NewWriter(out)
 	if _, err := io.Copy(gz, in); err != nil {
+		gz.Close()
 		w.logger.Error("Compress log_file failed: %v", err)
+		return false
 	}
-	gz.Close()
-	out.Close()
-	os.Remove(filename)
+	if err := gz.Close(); err != nil {
+		w.logger.Error("close compressed data failed: %v", err)
+		return false
+	}
+	if err := out.Sync(); err != nil {
+		w.logger.Error("sync compressed data failed: %v", err)
+		return false
+	}
+	if err := out.Close(); err != nil {
+		w.logger.Error("close compressed file failed: %v", err)
+		return false
+	}
+	// Link publishes atomically without replacing an existing archive.
+	if err := os.Link(out.Name(), filename+".gz"); err != nil {
+		w.logger.Error("publish compressed data failed: %v", err)
+		return false
+	}
+	if err := os.Remove(filename); err != nil {
+		w.logger.Error("remove archived data log failed: %v", err)
+		return false
+	}
+	return true
 }
 
 // manageBackups keeps at most backupCount compressed backups, deleting the oldest.

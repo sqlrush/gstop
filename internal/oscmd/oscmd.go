@@ -70,6 +70,8 @@ func (r *Runner) run(parent context.Context, command string, check bool) (string
 	}
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
+	cleanup := isolateCommand(cmd, 0)
+	defer cleanup()
 	cmd.WaitDelay = 250 * time.Millisecond
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -105,6 +107,8 @@ func (r *Runner) RunBackground(command string, timeout time.Duration) {
 		defer cancel()
 
 		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
+		cleanup := isolateCommand(cmd, 5*time.Second)
+		defer cleanup()
 		// WaitDelay bounds the grace period between SIGTERM (on ctx timeout) and
 		// the forced SIGKILL, mirroring the Python terminate-then-kill sequence.
 		cmd.WaitDelay = 5 * time.Second

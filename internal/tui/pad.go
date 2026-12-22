@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"sync/atomic"
+
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/uniseg"
 
@@ -20,24 +22,24 @@ type cell struct {
 // drawn into a DumpData snapshot (as create_logged_pad did), and blits its
 // contents to a region of the real screen with clipping.
 //
-// A Pad is not safe for concurrent use; callers serialise draw and blit with the
-// owning monitor's lock, exactly as the original held monitor.lock around print.
+// Callers serialise drawing with the owning monitor's lock. Visibility may be
+// changed by the UI while background collectors check whether details are needed.
 type Pad struct {
 	height, width int
 	cells         []cell
 	dump          model.DumpData
-	toScreen      bool
+	toScreen      atomic.Bool
 }
 
 // NewPad returns a blank pad of the given size with drawing-to-screen enabled.
 func NewPad(height, width int) *Pad {
 	p := &Pad{
-		height:   height,
-		width:    width,
-		cells:    make([]cell, height*width),
-		dump:     model.NewDumpData(),
-		toScreen: true,
+		height: height,
+		width:  width,
+		cells:  make([]cell, height*width),
+		dump:   model.NewDumpData(),
 	}
+	p.toScreen.Store(true)
 	p.blank()
 	return p
 }
@@ -98,10 +100,10 @@ func (p *Pad) Clear() {
 
 // SetVisible controls whether Blit draws to the screen, corresponding to the
 // print_to_screen flag used to switch between the normal and memory views.
-func (p *Pad) SetVisible(v bool) { p.toScreen = v }
+func (p *Pad) SetVisible(v bool) { p.toScreen.Store(v) }
 
 // Visible reports the current print_to_screen flag.
-func (p *Pad) Visible() bool { return p.toScreen }
+func (p *Pad) Visible() bool { return p.toScreen.Load() }
 
 // DumpData returns a deep copy of the current screen snapshot.
 func (p *Pad) DumpData() model.DumpData { return p.dump.Clone() }
@@ -116,7 +118,7 @@ func (p *Pad) Blit(screen tcell.Screen, beginX, beginY int) {
 // BlitViewport copies the pad to screen starting at sourceY. It is used by
 // scrollable full-screen views whose content is taller than the terminal.
 func (p *Pad) BlitViewport(screen tcell.Screen, beginX, beginY, sourceY int) {
-	if !p.toScreen || screen == nil {
+	if !p.Visible() || screen == nil {
 		return
 	}
 	if sourceY < 0 {

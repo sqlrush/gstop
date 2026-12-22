@@ -53,9 +53,11 @@ type OSMonitor struct {
 
 	values []string
 
-	physicalDevices []string
-	multiDisk       bool
-	osCmd           []string
+	physicalDevices   []string
+	multiDisk         bool
+	osCmd             []string
+	lastDiskDiscovery time.Time
+	ioStartOnce       sync.Once
 
 	osValues [osCmdCount]string
 	osOK     [osCmdCount]bool
@@ -100,10 +102,7 @@ func (m *OSMonitor) Init(beginX, beginY, width int) {
 	}
 	m.buildCommands()
 
-	if len(m.physicalDevices) > 0 {
-		interval := m.deps.Cfg.GetInt("main.interval", defaultInterval)
-		go m.ioRefresher(interval)
-	}
+	m.startIORefresher()
 }
 
 // parseConfig reads operating_system.cfg lines of the form
@@ -129,19 +128,23 @@ func (m *OSMonitor) parseConfig() error {
 
 // initPhysicalDevices resolves the gaussdb data directory to its backing block
 // device, then walks lsblk parents down to the physical disks. On any failure it
-// logs and leaves physicalDevices empty so the panel degrades to zeros.
+// logs and leaves physicalDevices empty for a later bounded retry.
 func (m *OSMonitor) initPhysicalDevices() {
-	dataPath, ok := m.dataPath()
+	m.initPhysicalDevicesContext(context.Background())
+}
+
+func (m *OSMonitor) initPhysicalDevicesContext(ctx context.Context) {
+	dataPath, ok := m.dataPath(ctx)
 	if !ok {
 		return
 	}
-	dfCmd := fmt.Sprintf("df -P %s | awk 'NR==2 {print $1}'", dataPath)
-	device, ok := m.deps.OS.Run(dfCmd, true)
+	dfCmd := fmt.Sprintf("df -P '%s' | awk 'NR==2 {print $1}'", strings.ReplaceAll(dataPath, "'", "'\"'\"'"))
+	device, ok := m.run(ctx, dfCmd, true)
 	if !ok {
 		m.deps.Logger.Error("Get GaussDB device failed, cmd: %s", dfCmd)
 		return
 	}
-	devices, err := m.resolvePhysicalDevices(device)
+	devices, err := m.resolvePhysicalDevices(ctx, device)
 	if err != nil {
 		m.deps.Logger.Error("Get GaussDB physical device failed: %v", err)
 		return
@@ -151,9 +154,9 @@ func (m *OSMonitor) initPhysicalDevices() {
 
 // dataPath finds the gaussdb -D data directory, applying the /var/chroot fallback
 // used when the process runs in a chroot.
-func (m *OSMonitor) dataPath() (string, bool) {
+func (m *OSMonitor) dataPath(ctx context.Context) (string, bool) {
 	cmd := "ps -ux | grep bin/gaussdb | grep -v grep | awk 'match($0, /-D ([^ ]+)/, a) {print a[1]}'"
-	out, ok := m.deps.OS.Run(cmd, true)
+	out, ok := m.run(ctx, cmd, true)
 	if !ok || out == "" {
 		m.deps.Logger.Error("Get GaussDB data path failed, cmd: %s", cmd)
 		return "", false
@@ -171,9 +174,9 @@ func (m *OSMonitor) dataPath() (string, bool) {
 
 // resolvePhysicalDevices returns the sorted physical disks that back devicePath,
 // walking the lsblk NAME/TYPE/PKNAME graph (which handles LVM/dm layering).
-func (m *OSMonitor) resolvePhysicalDevices(devicePath string) ([]string, error) {
+func (m *OSMonitor) resolvePhysicalDevices(ctx context.Context, devicePath string) ([]string, error) {
 	devName := filepath.Base(devicePath)
-	out, ok := m.deps.OS.Run("lsblk -nl -o NAME,TYPE,PKNAME", true)
+	out, ok := m.run(ctx, "lsblk -nl -o NAME,TYPE,PKNAME", true)
 	if !ok {
 		return nil, fmt.Errorf("lsblk command returned none")
 	}
@@ -277,6 +280,15 @@ func (m *OSMonitor) RefreshContext(ctx context.Context) {
 }
 
 func (m *OSMonitor) RefreshWithContext(ctx context.Context) error {
+	if len(m.physicalDevices) == 0 && (len(m.osCmd) == 0 || m.osCmd[0] == "") &&
+		(m.lastDiskDiscovery.IsZero() || time.Since(m.lastDiskDiscovery) >= metadataRetryInterval) {
+		m.lastDiskDiscovery = time.Now()
+		m.initPhysicalDevicesContext(ctx)
+		if len(m.physicalDevices) > 0 {
+			m.buildCommands()
+			m.startIORefresher()
+		}
+	}
 	osValues, osOK, err := m.collectCommands(ctx)
 	if err != nil {
 		return err
@@ -321,6 +333,9 @@ func (m *OSMonitor) collectCommands(ctx context.Context) ([osCmdCount]string, [o
 			return values, ok, fmt.Errorf("os probe %d is not configured", i)
 		}
 		cmd := m.osCmd[i]
+		if i == 0 && cmd == "" {
+			continue // CPU, memory and load remain available while disk discovery retries.
+		}
 		if cmd == "" {
 			return values, ok, fmt.Errorf("os probe %d is not configured", i)
 		}
@@ -414,7 +429,7 @@ func (m *OSMonitor) computeValue(i int, now time.Time) string {
 // computeIO derives one IO rate from the diskstats diff over the refresh interval.
 func (m *OSMonitor) computeIO(i int, now time.Time) string {
 	if !m.osOK[0] || !m.hasDiskTime {
-		return ""
+		return "N/A"
 	}
 	interval := now.Sub(m.lastDiskTime).Seconds()
 	return pyFloat(round2(m.ioStat(m.items[i], interval)))
@@ -500,6 +515,16 @@ func (m *OSMonitor) ioStat(item string, interval float64) float64 {
 
 // ioRefresher streams `iostat -x <interval>` and accumulates aqu-sz across the
 // tracked devices per report, mirroring the io_refresher thread.
+func (m *OSMonitor) startIORefresher() {
+	if len(m.physicalDevices) == 0 {
+		return
+	}
+	m.ioStartOnce.Do(func() {
+		interval := m.deps.Cfg.GetInt("main.interval", defaultInterval)
+		go m.ioRefresher(interval)
+	})
+}
+
 func (m *OSMonitor) ioRefresher(interval int) {
 	command := fmt.Sprintf("iostat -x %d", interval)
 	cmd := exec.Command("/bin/sh", "-c", command)

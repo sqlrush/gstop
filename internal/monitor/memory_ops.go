@@ -1,6 +1,8 @@
 package monitor
 
 import (
+	"context"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,21 +43,21 @@ func memRowNames(rows []dbconn.Row, idx int) []string {
 }
 
 // refreshSummaryInfo builds Panel0: process/dynamic/shared limits, usage, and
-// usage percentages. Any missing or zero limit yields the all-zero row. Port of
+// usage percentages. Missing or invalid limits reject the sample. Port of
 // refresh_summary_info.
-func (m *MemoryMonitor) refreshSummaryInfo() memPanel {
+func (m *MemoryMonitor) refreshSummaryInfo(ctx context.Context) (memPanel, error) {
 	p := memPanel{
 		title:  "",
 		header: append([]string(nil), m.items...),
 		width:  append([]int(nil), m.widths...),
 	}
 	now := time.Now().Format("2006-01-02 15:04:05")
-	zeroRow := []any{now, 0, 0, 0, 0, 0, 0, 0, 0}
-
-	rows := m.deps.DB.Query(memSummaryQuery)
+	rows := m.query(ctx, memSummaryQuery)
 	if rows == nil {
-		m.deps.Logger.Error("Exec query failed.")
-		return p
+		return p, queryFailure(ctx, "memory summary query")
+	}
+	if !rowsHaveWidth(rows, 2) {
+		return p, fmt.Errorf("memory summary query returned invalid result shape")
 	}
 
 	raw := map[string]any{}
@@ -65,15 +67,17 @@ func (m *MemoryMonitor) refreshSummaryInfo() memPanel {
 		raw[t] = r.Col(1)
 		num[t] = memFloat(r, 1)
 	}
+	for _, name := range []string{"max_process_memory", "process_used_memory", "max_dynamic_memory", "dynamic_used_memory", "max_shared_memory", "shared_used_memory"} {
+		if value, ok := raw[name]; !ok || !validMemoryValue(value) {
+			return p, fmt.Errorf("memory summary is missing a valid %s value", name)
+		}
+	}
 
 	maxProcess := num["max_process_memory"]
 	maxDynamic := num["max_dynamic_memory"]
 	maxShared := num["max_shared_memory"]
-	if maxProcess == 0 || maxDynamic == 0 || maxShared == 0 {
-		m.deps.Logger.Error("Invalid value, max_process_memory = %v, max_dynamic_memory = %v, max_shared_memory = %v.",
-			maxProcess, maxDynamic, maxShared)
-		p.value = [][]any{zeroRow}
-		return p
+	if maxProcess <= 0 || maxDynamic <= 0 || maxShared <= 0 {
+		return p, fmt.Errorf("invalid memory limits: process=%v dynamic=%v shared=%v", maxProcess, maxDynamic, maxShared)
 	}
 
 	rawOr0 := func(k string) any {
@@ -88,19 +92,24 @@ func (m *MemoryMonitor) refreshSummaryInfo() memPanel {
 		rawOr0("max_dynamic_memory"), rawOr0("dynamic_used_memory"), round2(num["dynamic_used_memory"] / maxDynamic * 100),
 		rawOr0("max_shared_memory"), rawOr0("shared_used_memory"), round2(num["shared_used_memory"] / maxShared * 100),
 	}}
-	return p
+	return p, nil
 }
 
 // refreshDynamicInfo builds Panel1 (TOP 5 dynamic global memory) as a transposed
 // table: a label column, a SUM column, then up to five context columns. Value has
 // exactly two rows (TOTAL, FREE). Port of refresh_dynamic_info.
-func (m *MemoryMonitor) refreshDynamicInfo() memPanel {
+func (m *MemoryMonitor) refreshDynamicInfo(ctx context.Context) (memPanel, error) {
 	p := memPanel{title: memPanel1Title, value: [][]any{{}, {}}}
 
-	rows := m.deps.DB.Query(memDynamicQuery)
+	rows := m.query(ctx, memDynamicQuery)
 	if rows == nil {
-		m.deps.Logger.Error("Exec query failed.")
-		return memPanel{title: memPanel1Title}
+		return p, queryFailure(ctx, "dynamic memory context query")
+	}
+	if !rowsHaveWidth(rows, 3) {
+		return p, fmt.Errorf("dynamic memory context query returned invalid result shape")
+	}
+	if !validMemoryColumns(rows, 1, 2) {
+		return p, fmt.Errorf("dynamic memory context query returned invalid memory values")
 	}
 
 	delta := m.calcDelta(20, memRowNames(rows, 0))
@@ -124,27 +133,37 @@ func (m *MemoryMonitor) refreshDynamicInfo() memPanel {
 		name := r.Str(0)
 		memAddColumn(&p, len([]rune(name))+d, []any{name, round2(memFloat(r, 1)), round2(memFloat(r, 2))})
 	}
-	return p
+	return p, nil
 }
 
 // refreshSessionInfo builds Panel2 (TOP 10 session memory). Port of refresh_session_info.
-func (m *MemoryMonitor) refreshSessionInfo() memPanel {
-	rows := m.deps.DB.Query(memSessionQuery)
+func (m *MemoryMonitor) refreshSessionInfo(ctx context.Context) (memPanel, error) {
+	rows := m.query(ctx, memSessionQuery)
 	if rows == nil {
-		m.deps.Logger.Error("Exec query failed.")
-		return memPanel{title: memPanel2Title}
+		return memPanel{}, queryFailure(ctx, "session memory context query")
 	}
-	return m.buildTopPanel(memPanel2Title, "SESSION_ID", rows, memSessionKey, 2, 5)
+	if !rowsHaveWidth(rows, 8) {
+		return memPanel{}, fmt.Errorf("session memory context query returned invalid result shape")
+	}
+	if !validMemoryColumns(rows, 5, 6, 7) {
+		return memPanel{}, fmt.Errorf("session memory context query returned invalid memory values")
+	}
+	return m.buildTopPanel(memPanel2Title, "SESSION_ID", rows, memSessionKey, 2, 5), nil
 }
 
 // refreshThreadInfo builds Panel3 (TOP 10 thread memory). Port of refresh_thread_info.
-func (m *MemoryMonitor) refreshThreadInfo() memPanel {
-	rows := m.deps.DB.Query(memThreadQuery)
+func (m *MemoryMonitor) refreshThreadInfo(ctx context.Context) (memPanel, error) {
+	rows := m.query(ctx, memThreadQuery)
 	if rows == nil {
-		m.deps.Logger.Error("Exec query failed.")
-		return memPanel{title: memPanel3Title}
+		return memPanel{}, queryFailure(ctx, "thread memory context query")
 	}
-	return m.buildTopPanel(memPanel3Title, "TID", rows, memThreadKey, 3, 6)
+	if !rowsHaveWidth(rows, 9) {
+		return memPanel{}, fmt.Errorf("thread memory context query returned invalid result shape")
+	}
+	if !validMemoryColumns(rows, 6, 7, 8) {
+		return memPanel{}, fmt.Errorf("thread memory context query returned invalid memory values")
+	}
+	return m.buildTopPanel(memPanel3Title, "TID", rows, memThreadKey, 3, 6), nil
 }
 
 // memRowKey identifies which entity (session or thread) a raw row belongs to and

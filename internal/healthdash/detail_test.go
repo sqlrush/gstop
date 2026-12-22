@@ -172,7 +172,7 @@ func TestDetailSchemaQualifiedSQLResolvesDuplicatePlanTable(t *testing.T) {
 				"Index Scan using plan_data_lookup_idx on plan_data  (cost=0.00..2.47 rows=1 width=412)\n" +
 					"  Index Cond: (lookup_key = 500000)",
 			}}
-		case query == "EXPLAIN "+sqlText:
+		case query == "EXPLAIN (VERBOSE) "+sqlText:
 			return []dbconn.Row{{
 				"Seq Scan on plan_data  (cost=0.00..1469484.79 rows=1 width=412)\n" +
 					"  Filter: (lookup_key = 500000)",
@@ -202,7 +202,7 @@ func TestDetailSchemaQualifiedSQLResolvesDuplicatePlanTable(t *testing.T) {
 		}
 	}
 
-	detail := NewDetailLoader(fake).Load(context.Background(), 3877360001, sqlText)
+	detail := newFixtureDetailLoader(fake).Load(context.Background(), 3877360001, sqlText)
 	if len(detail.Tables) != 1 {
 		t.Fatalf("tables=%+v notices=%+v", detail.Tables, detail.Notices)
 	}
@@ -234,7 +234,9 @@ func TestDetailDoesNotBorrowSchemaAcrossUnqualifiedRelation(t *testing.T) {
 	fake := newOrderedDetailQueryer(dbcompat.KindOpenGauss)
 	fake.respond = func(query string) []dbconn.Row {
 		switch {
-		case query == "EXPLAIN (VERBOSE) "+sqlText:
+		case isStatementHistoryProbe(query):
+			return statementHistoryDetailColumns()
+		case strings.Contains(query, "SELECT query_plan FROM"):
 			return []dbconn.Row{{
 				"Seq Scan on plan_data  (cost=0.00..10.00 rows=1 width=8)\n" +
 					"  Filter: (id = 1)",
@@ -247,7 +249,7 @@ func TestDetailDoesNotBorrowSchemaAcrossUnqualifiedRelation(t *testing.T) {
 		}
 	}
 
-	detail := NewDetailLoader(fake).Load(context.Background(), 8810, sqlText)
+	detail := newFixtureDetailLoader(fake).Load(context.Background(), 8810, sqlText)
 	if len(detail.Tables) != 1 || detail.Tables[0].Access.Schema != "" ||
 		detail.Tables[0].Index.Assessment != IndexVerify {
 		t.Fatalf("unqualified access was not kept ambiguous: tables=%+v notices=%+v",
@@ -261,8 +263,8 @@ func TestDetailDoesNotBorrowSchemaAcrossUnqualifiedRelation(t *testing.T) {
 			break
 		}
 	}
-	if !foundBareResolution {
-		t.Fatalf("unqualified table bypassed ambiguity check: %v", fake.orderedQueries())
+	if foundBareResolution {
+		t.Fatalf("unqualified table must not guess monitor search_path: %v", fake.orderedQueries())
 	}
 }
 
@@ -283,7 +285,7 @@ func TestDetailPrefersVerboseExplain(t *testing.T) {
 		}
 	}
 
-	detail := NewDetailLoader(fake).Load(context.Background(), 8801, sqlText)
+	detail := newFixtureDetailLoader(fake).Load(context.Background(), 8801, sqlText)
 	if detail.PlanSource != PlanSourceExplain ||
 		len(detail.PlanLines) == 0 ||
 		!strings.Contains(detail.PlanLines[0], "public.orders") {
@@ -298,7 +300,7 @@ func TestDetailPrefersVerboseExplain(t *testing.T) {
 	}
 }
 
-func TestDetailFallsBackWhenVerboseExplainIsUnavailable(t *testing.T) {
+func TestDetailDoesNotRetryWhenVerboseExplainIsUnavailable(t *testing.T) {
 	const sqlText = "select id from public.orders where id=2"
 	fake := newOrderedDetailQueryer(dbcompat.KindOpenGauss)
 	fake.respond = func(query string) []dbconn.Row {
@@ -312,22 +314,22 @@ func TestDetailFallsBackWhenVerboseExplainIsUnavailable(t *testing.T) {
 		}
 	}
 
-	detail := NewDetailLoader(fake).Load(context.Background(), 8802, sqlText)
-	if detail.PlanSource != PlanSourceExplain || len(detail.PlanLines) == 0 {
+	detail := newFixtureDetailLoader(fake).Load(context.Background(), 8802, sqlText)
+	if detail.PlanQuality != PlanQualityNone || detail.Stages[StageEstimate].State != StageError {
 		t.Fatalf("detail plan source=%q lines=%v", detail.PlanSource, detail.PlanLines)
 	}
 	queries := fake.orderedQueries()
 	verboseIndex := indexOfExactQuery(queries, "EXPLAIN (VERBOSE) "+sqlText)
 	plainIndex := indexOfExactQuery(queries, "EXPLAIN "+sqlText)
-	if verboseIndex < 0 || plainIndex <= verboseIndex {
-		t.Fatalf("EXPLAIN order is not verbose then fallback: %v", queries)
+	if verboseIndex < 0 || plainIndex >= 0 {
+		t.Fatalf("EXPLAIN must have a single attempt: %v", queries)
 	}
 }
 
 func TestDetailDoesNotFallbackAfterVerboseExplainCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	fake := &cancelOnVerboseQueryer{cancel: cancel}
-	NewDetailLoader(fake).Load(ctx, 8803, "select id from public.orders")
+	newFixtureDetailLoader(fake).Load(ctx, 8803, "select id from public.orders")
 
 	queries := fake.orderedQueries()
 	if indexOfExactQuery(queries, "EXPLAIN (VERBOSE) select id from public.orders") < 0 {
@@ -377,7 +379,7 @@ func TestDetailMaintenanceStatementsMarkIndexAdviceNotApplicable(t *testing.T) {
 				}
 			}
 
-			detail := NewDetailLoader(fake).Load(context.Background(), 8890, sqlText)
+			detail := newFixtureDetailLoader(fake).Load(context.Background(), 8890, sqlText)
 			if len(detail.Tables) != 1 {
 				t.Fatalf("tables=%+v notices=%+v", detail.Tables, detail.Notices)
 			}
@@ -410,7 +412,7 @@ func TestDetailUnqualifiedMaintenanceKeepsNotApplicableWhenSchemaIsAmbiguous(t *
 		}
 	}
 
-	detail := NewDetailLoader(fake).Load(context.Background(), 8891, sqlText)
+	detail := newFixtureDetailLoader(fake).Load(context.Background(), 8891, sqlText)
 	if len(detail.Tables) != 1 {
 		t.Fatalf("tables=%+v notices=%+v", detail.Tables, detail.Notices)
 	}
@@ -439,7 +441,7 @@ func TestCatalogDiagnosisMalformedSQLSuppressesIndexDDL(t *testing.T) {
 		}
 	}
 
-	result := NewDetailLoader(fake).collectTableDiagnosesResult(
+	result := newFixtureDetailLoader(fake).collectTableDiagnosesResult(
 		context.Background(),
 		[]TableAccess{{
 			Schema: "public", Table: "orders", ScanType: "Seq Scan",
@@ -475,7 +477,7 @@ func TestMaintenanceKeepsNotApplicableWhenIndexCatalogQueryFails(t *testing.T) {
 				}
 			}
 
-			result := NewDetailLoader(fake).collectTableDiagnosesResult(
+			result := newFixtureDetailLoader(fake).collectTableDiagnosesResult(
 				context.Background(),
 				[]TableAccess{{Schema: "public", Table: "orders", ScanType: "Seq Scan"}},
 				RuntimeEvidence{}, PlanAnalysis{}, sqlText,
@@ -508,7 +510,7 @@ func indexOfExactQuery(queries []string, want string) int {
 	return -1
 }
 
-func TestDetailKeepsHistoryForDisplayAndExplainForCatalog(t *testing.T) {
+func TestDetailReusesHistoryForDisplayAndCatalog(t *testing.T) {
 	fake := newOrderedDetailQueryer(dbcompat.KindOpenGauss)
 	fake.respond = func(query string) []dbconn.Row {
 		switch {
@@ -519,7 +521,7 @@ func TestDetailKeepsHistoryForDisplayAndExplainForCatalog(t *testing.T) {
 				"Index Scan using plan_data_lookup_idx on plan_data  (cost=0.00..2.47 rows=1 width=412)\n" +
 					"  Index Cond: (lookup_key = 500000)",
 			}}
-		case query == "EXPLAIN select id,payload from plan_data where lookup_key=500000":
+		case query == "EXPLAIN (VERBOSE) select id,payload from plan_data where lookup_key=500000":
 			return []dbconn.Row{{
 				"Seq Scan on plan_data  (cost=0.00..1469484.79 rows=1 width=412)\n" +
 					"  Filter: (lookup_key = 500000)",
@@ -528,7 +530,7 @@ func TestDetailKeepsHistoryForDisplayAndExplainForCatalog(t *testing.T) {
 			return []dbconn.Row{}
 		}
 	}
-	loader := NewDetailLoader(fake)
+	loader := newFixtureDetailLoader(fake)
 	loader.catalogDiagnose = func(
 		_ context.Context,
 		accesses []TableAccess,
@@ -552,15 +554,15 @@ func TestDetailKeepsHistoryForDisplayAndExplainForCatalog(t *testing.T) {
 	if detail.PlanSource != PlanSourceHistory {
 		t.Fatalf("display source=%q detail=%+v", detail.PlanSource, detail)
 	}
-	if detail.CatalogSource != PlanSourceExplain {
+	if detail.CatalogSource != PlanSourceHistory {
 		t.Fatalf("catalog source=%q detail=%+v", detail.CatalogSource, detail)
 	}
-	if len(detail.Tables) != 1 || detail.Tables[0].Access.ScanType != "Seq Scan" {
+	if len(detail.Tables) != 1 || detail.Tables[0].Access.ScanType != "Index Scan" {
 		t.Fatalf("catalog tables=%+v", detail.Tables)
 	}
 }
 
-func TestDetailSuggestsIndexFromCurrentPlanWhenHistoryReferencesDroppedIndex(t *testing.T) {
+func TestDetailReportsDroppedIndexFromCapturedHistoryWithoutReplanning(t *testing.T) {
 	const schema = "gsbench_e2e_20260801_100g"
 	const sqlText = "SELECT id,payload FROM \"" + schema +
 		"\".plan_data WHERE lookup_key=500000"
@@ -574,7 +576,7 @@ func TestDetailSuggestsIndexFromCurrentPlanWhenHistoryReferencesDroppedIndex(t *
 				"Index Scan using plan_data_lookup_idx on plan_data  (cost=0.00..2.47 rows=1 width=412)\n" +
 					"  Index Cond: (lookup_key = 500000)",
 			}}
-		case query == "EXPLAIN "+sqlText:
+		case query == "EXPLAIN (VERBOSE) "+sqlText:
 			return []dbconn.Row{{
 				"Seq Scan on plan_data  (cost=0.00..1469484.79 rows=1 width=412)\n" +
 					"  Filter: (lookup_key = 500000)",
@@ -604,18 +606,18 @@ func TestDetailSuggestsIndexFromCurrentPlanWhenHistoryReferencesDroppedIndex(t *
 		}
 	}
 
-	detail := NewDetailLoader(fake).Load(context.Background(), 3877360001, sqlText)
+	detail := newFixtureDetailLoader(fake).Load(context.Background(), 3877360001, sqlText)
 	if detail.PlanSource != PlanSourceHistory {
 		t.Fatalf("display source=%q", detail.PlanSource)
 	}
-	if detail.CatalogSource != PlanSourceExplain {
+	if detail.CatalogSource != PlanSourceHistory {
 		t.Fatalf("catalog source=%q", detail.CatalogSource)
 	}
 	if len(detail.Tables) != 1 {
 		t.Fatalf("tables=%+v notices=%+v", detail.Tables, detail.Notices)
 	}
 	table := detail.Tables[0]
-	if table.Access.ScanType != "Seq Scan" {
+	if table.Access.ScanType != "Index Scan" {
 		t.Fatalf("access=%+v", table.Access)
 	}
 	if table.Index.Assessment != IndexUnreasonable || table.Index.SuggestedDDL == "" {
@@ -646,7 +648,7 @@ func TestDetailUsesHistoricalRealPlanFirst(t *testing.T) {
 		return []dbconn.Row{}
 	}
 
-	detail := NewDetailLoader(fake).Load(context.Background(), 77, "select * from orders")
+	detail := newFixtureDetailLoader(fake).Load(context.Background(), 77, "select * from orders")
 
 	if detail.PlanSource != PlanSourceHistory || len(detail.PlanLines) != 1 {
 		t.Fatalf("detail = %+v", detail)
@@ -677,7 +679,7 @@ func TestDetailHistorySkipsEmptyLatestPlan(t *testing.T) {
 		}
 	}
 
-	detail := NewDetailLoader(fake).Load(
+	detail := newFixtureDetailLoader(fake).Load(
 		context.Background(), 78, "select * from orders where customer_id = $1",
 	)
 
@@ -713,7 +715,7 @@ func TestDetailHistoryUsesOneBoundedWindow(t *testing.T) {
 		}
 	}
 
-	detail := NewDetailLoader(fake).Load(
+	detail := newFixtureDetailLoader(fake).Load(
 		context.Background(), 79, "select * from orders where customer_id = $1",
 	)
 
@@ -743,7 +745,7 @@ func TestDetailFallsBackToGaussDBRunningPlan(t *testing.T) {
 		}
 	}
 
-	detail := NewDetailLoader(fake).Load(context.Background(), 88, "")
+	detail := newFixtureDetailLoader(fake).Load(context.Background(), 88, "")
 
 	if detail.SQLText != "select running" ||
 		detail.PlanSource != PlanSourceRelocatedRuntime ||
@@ -762,14 +764,14 @@ func TestDetailFallsBackToReadOnlyExplainEstimate(t *testing.T) {
 			return []dbconn.Row{}
 		case strings.Contains(query, "FROM dbe_perf.statement "):
 			return []dbconn.Row{{"select estimated"}}
-		case query == "EXPLAIN select estimated":
+		case query == "EXPLAIN (VERBOSE) select estimated":
 			return []dbconn.Row{{"Estimate Plan"}}
 		default:
 			return []dbconn.Row{}
 		}
 	}
 
-	detail := NewDetailLoader(fake).Load(context.Background(), 99, "")
+	detail := newFixtureDetailLoader(fake).Load(context.Background(), 99, "select estimated")
 
 	if detail.PlanSource != PlanSourceExplain || detail.PlanLines[0] != "Estimate Plan" {
 		t.Fatalf("detail = %+v", detail)
@@ -796,7 +798,7 @@ func TestDetailReportsExplainFailureWithoutExecutingSQL(t *testing.T) {
 		return []dbconn.Row{}
 	}
 
-	detail := NewDetailLoader(fake).Load(context.Background(), 100, "select * from t where id = $1")
+	detail := newFixtureDetailLoader(fake).Load(context.Background(), 100, "select * from t where id = $1")
 
 	if detail.Error == "" || detail.PlanSource != "" || len(detail.PlanLines) != 0 {
 		t.Fatalf("detail = %+v", detail)
@@ -815,7 +817,7 @@ func TestDetailRejectsMultipleStatementsBeforeExplain(t *testing.T) {
 		return []dbconn.Row{}
 	}
 
-	detail := NewDetailLoader(fake).Load(context.Background(), 101, "select 1; delete from important")
+	detail := newFixtureDetailLoader(fake).Load(context.Background(), 101, "select 1; delete from important")
 
 	if !strings.Contains(detail.Error, "多语句") {
 		t.Fatalf("detail error = %q", detail.Error)
@@ -834,7 +836,7 @@ func TestDetailKeepsPlanWhenOptionalEvidenceIsUnavailable(t *testing.T) {
 		return []dbconn.Row{}
 	}
 
-	detail := NewDetailLoader(fake).Load(context.Background(), 202, "select * from public.orders")
+	detail := newFixtureDetailLoader(fake).Load(context.Background(), 202, "select * from public.orders")
 
 	if detail.Plan.Hotspot == nil || len(detail.PlanLines) != 1 ||
 		!strings.Contains(detail.PlanLines[0], "→ HOT") {
@@ -860,7 +862,7 @@ func TestDetailCPUAndASHQueriesAreBoundedAndReadOnly(t *testing.T) {
 			return []dbconn.Row{{time.Date(2026, 7, 23, 12, 0, 0, 0, time.Local), float64(5000), float64(10000)}}
 		case strings.Contains(query, "FROM pg_catalog.pg_attribute") &&
 			strings.Contains(query, "local_active_session"):
-			return rowsOfStrings("sample_time", "unique_query_id", "state", "event", "wait_status")
+			return rowsOfStrings("sample_time", "unique_query_id", "state", "event", "wait_status", "db_name")
 		case strings.Contains(query, "FROM dbe_perf.local_active_session"):
 			return []dbconn.Row{{time.Now(), "active", "none", "none"}}
 		default:
@@ -868,7 +870,7 @@ func TestDetailCPUAndASHQueriesAreBoundedAndReadOnly(t *testing.T) {
 		}
 	}
 
-	detail := NewDetailLoader(fake).Load(context.Background(), 303, "select * from public.orders")
+	detail := newFixtureDetailLoader(fake).Load(context.Background(), 303, "select * from public.orders")
 
 	if !detail.Runtime.CPU.Available || !detail.Runtime.ASH.Available {
 		t.Fatalf("runtime=%+v notices=%+v", detail.Runtime, detail.Notices)
@@ -910,7 +912,7 @@ func TestDetailFallsBackFromLocalASHToGSASP(t *testing.T) {
 			return []dbconn.Row{}
 		case strings.Contains(query, "FROM pg_catalog.pg_attribute") &&
 			strings.Contains(query, "gs_asp"):
-			return rowsOfStrings("sample_time", "unique_query_id", "state", "event", "wait_status")
+			return rowsOfStrings("sample_time", "unique_query_id", "state", "event", "wait_status", "db_name")
 		case strings.Contains(strings.ToLower(query), "from dbe_perf.gs_asp"):
 			return []dbconn.Row{{time.Now(), "active", "", ""}}
 		default:
@@ -918,7 +920,7 @@ func TestDetailFallsBackFromLocalASHToGSASP(t *testing.T) {
 		}
 	}
 
-	detail := NewDetailLoader(fake).Load(context.Background(), 404, "select 1")
+	detail := newFixtureDetailLoader(fake).Load(context.Background(), 404, "select 1")
 	if !detail.Runtime.ASH.Available || detail.Runtime.ASH.OnCPUSamples != 1 {
 		t.Fatalf("runtime=%+v notices=%+v", detail.Runtime, detail.Notices)
 	}
@@ -942,7 +944,7 @@ func TestDetailLoadsGaussTimestampOnlyStatistics(t *testing.T) {
 			return []dbconn.Row{}
 		}
 	}
-	loader := NewDetailLoader(fake)
+	loader := newFixtureDetailLoader(fake)
 
 	evidence := loader.loadStatisticsEvidence(context.Background(), TableAccess{
 		Schema: "public", Table: "orders",
@@ -980,7 +982,7 @@ func TestDetailLoadsExactStatisticsWithoutCurrentSettingCall(t *testing.T) {
 			return []dbconn.Row{}
 		}
 	}
-	loader := NewDetailLoader(fake)
+	loader := newFixtureDetailLoader(fake)
 
 	evidence := loader.loadStatisticsEvidence(context.Background(), TableAccess{
 		Schema: "public", Table: "orders",
@@ -1019,7 +1021,7 @@ func TestDetailLoadHonorsCancellation(t *testing.T) {
 	fake := &blockingDetailQueryer{started: make(chan struct{})}
 	done := make(chan Detail, 1)
 	go func() {
-		done <- NewDetailLoader(fake).Load(ctx, 77, "select 1")
+		done <- newFixtureDetailLoader(fake).Load(ctx, 77, "select 1")
 	}()
 	<-fake.started
 	cancel()
@@ -1048,7 +1050,7 @@ func isStatementHistoryProbe(query string) bool {
 
 func statementHistoryDetailColumns() []dbconn.Row {
 	return rowsOfStrings(
-		"start_time", "unique_query_id", "query_plan", "cpu_time", "db_time",
+		"start_time", "unique_query_id", "query_plan", "cpu_time", "db_time", "db_name", "user_name",
 	)
 }
 
@@ -1182,7 +1184,7 @@ func (f *stageBlockingQueryer) QueryContext(ctx context.Context, query string) [
 			return nil
 		}
 	}
-	if query == "EXPLAIN select * from t" {
+	if query == "EXPLAIN (VERBOSE) select * from public.t" {
 		f.mu.Lock()
 		f.queries = append(f.queries, query)
 		f.mu.Unlock()
@@ -1320,7 +1322,7 @@ func TestDetailValidatesCapturedTupleBeforeGsGetExplain(t *testing.T) {
 		}
 	}
 	var patches []DetailPatch
-	NewDetailLoader(fake).LoadStream(context.Background(), target, func(p DetailPatch) bool {
+	newFixtureDetailLoader(fake).LoadStream(context.Background(), target, func(p DetailPatch) bool {
 		patches = append(patches, p)
 		return true
 	})
@@ -1359,7 +1361,7 @@ func TestDetailValidatesZeroSessionIDByPIDSQLAndQueryStart(t *testing.T) {
 		}
 	}
 	var patches []DetailPatch
-	NewDetailLoader(fake).LoadStream(context.Background(), target, func(p DetailPatch) bool {
+	newFixtureDetailLoader(fake).LoadStream(context.Background(), target, func(p DetailPatch) bool {
 		patches = append(patches, p)
 		return true
 	})
@@ -1377,7 +1379,7 @@ func TestDetailRejectsReusedCapturedPID(t *testing.T) {
 		}
 		return []dbconn.Row{}
 	}
-	NewDetailLoader(fake).LoadStream(context.Background(), DetailTarget{
+	newFixtureDetailLoader(fake).LoadStream(context.Background(), DetailTarget{
 		RequestID: 2, SQLID: 91, RepresentativePID: 901,
 		RepresentativeSessionID: "session-901",
 	}, func(DetailPatch) bool { return true })
@@ -1396,7 +1398,7 @@ func TestDetailHistoryIsAlwaysBoundedToSixtyMinutes(t *testing.T) {
 		}
 		return []dbconn.Row{}
 	}
-	NewDetailLoader(fake).LoadStream(context.Background(),
+	newFixtureDetailLoader(fake).LoadStream(context.Background(),
 		DetailTarget{RequestID: 3, SQLID: 93, SQLText: "select 93"},
 		func(DetailPatch) bool { return true })
 	for _, query := range fake.orderedQueries() {
@@ -1408,26 +1410,29 @@ func TestDetailHistoryIsAlwaysBoundedToSixtyMinutes(t *testing.T) {
 	}
 }
 
-func TestDetailPublishesEstimateBeforeBlockedHistoryFinishes(t *testing.T) {
+func TestDetailWaitsForCapturedHistoryBeforeOptInEstimate(t *testing.T) {
 	fake := newStageBlockingQueryer(dbcompat.KindOpenGauss)
-	loader := NewDetailLoader(fake)
+	loader := newFixtureDetailLoader(fake)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	patches := make(chan DetailPatch, 16)
+	patches := make(chan DetailPatch, 64)
 	done := make(chan struct{})
 	go func() {
-		loader.LoadStream(ctx, DetailTarget{
-			RequestID: 4, SQLID: 94, SQLText: "select * from t",
-		}, func(p DetailPatch) bool { patches <- p; return true })
+		loader.LoadStream(ctx, DetailTarget{RequestID: 4, SQLID: 94, SQLText: "select * from public.t"}, func(p DetailPatch) bool { patches <- p; return true })
 		close(done)
 	}()
-	waitForPatchQuality(t, patches, PlanQualityExplain, 250*time.Millisecond)
 	select {
-	case <-done:
-		t.Fatal("pipeline finished while history was intentionally blocked")
-	default:
+	case <-fake.historyStarted:
+	case <-time.After(time.Second):
+		t.Fatal("history did not start")
 	}
-	cancel()
+	for _, query := range fake.orderedQueries() {
+		if strings.Contains(query, "EXPLAIN ") {
+			t.Fatalf("replanned before history completed: %s", query)
+		}
+	}
+	close(fake.releaseHistory)
+	waitForPatchQuality(t, patches, PlanQualityExplain, time.Second)
 	<-done
 }
 
@@ -1449,7 +1454,7 @@ func TestDetailRelocatesAfterCapturedSessionBecomesStale(t *testing.T) {
 		}
 	}
 	var patches []DetailPatch
-	NewDetailLoader(fake).LoadStream(context.Background(), DetailTarget{
+	newFixtureDetailLoader(fake).LoadStream(context.Background(), DetailTarget{
 		RequestID: 5, SQLID: 95, RepresentativePID: 901,
 		RepresentativeSessionID: "session-901",
 	}, func(p DetailPatch) bool {
@@ -1472,13 +1477,13 @@ func TestDetailOpenGaussNeverCallsGsGetExplain(t *testing.T) {
 		switch {
 		case strings.Contains(query, "FROM pg_stat_activity"):
 			return []dbconn.Row{{int64(960), "session-960", int64(96), "select * from t"}}
-		case query == "EXPLAIN select * from t":
+		case query == "EXPLAIN (VERBOSE) select * from t":
 			return []dbconn.Row{{"Seq Scan on t  (cost=0.00..6.00 rows=1 width=4)"}}
 		default:
 			return []dbconn.Row{}
 		}
 	}
-	NewDetailLoader(fake).LoadStream(context.Background(), DetailTarget{
+	newFixtureDetailLoader(fake).LoadStream(context.Background(), DetailTarget{
 		RequestID: 6, SQLID: 96, RepresentativePID: 960,
 		RepresentativeSessionID: "session-960",
 	}, func(DetailPatch) bool { return true })
@@ -1492,7 +1497,7 @@ func TestDetailOpenGaussNeverCallsGsGetExplain(t *testing.T) {
 func TestDetailBindSQLDoesNotReachPlainExplain(t *testing.T) {
 	fake := newOrderedDetailQueryer(dbcompat.KindOpenGauss)
 	var notices []DiagnosticNotice
-	NewDetailLoader(fake).LoadStream(context.Background(), DetailTarget{
+	newFixtureDetailLoader(fake).LoadStream(context.Background(), DetailTarget{
 		RequestID: 7, SQLID: 97, SQLText: "select * from t where id = $1",
 	}, func(p DetailPatch) bool {
 		notices = append(notices, p.Notices...)
@@ -1532,7 +1537,7 @@ func TestDetailUsesCachedGsbenchPlanForNormalizedBindSQL(t *testing.T) {
 		}
 	}
 	var patches []DetailPatch
-	NewDetailLoader(fake).LoadStream(context.Background(), DetailTarget{
+	newFixtureDetailLoader(fake).LoadStream(context.Background(), DetailTarget{
 		RequestID: 71, SQLID: 971, SQLText: observedSQL,
 	}, func(p DetailPatch) bool {
 		patches = append(patches, p)
@@ -1587,8 +1592,8 @@ func TestDetailViewHidesBindFailureWhenReliablePlanExists(t *testing.T) {
 func TestDetailStageTimeoutDoesNotHideReadyEstimate(t *testing.T) {
 	fake := newStageBlockingQueryer(dbcompat.KindOpenGauss)
 	var patches []DetailPatch
-	NewDetailLoader(fake, 20*time.Millisecond).LoadStream(context.Background(),
-		DetailTarget{RequestID: 8, SQLID: 98, SQLText: "select * from t"},
+	newFixtureDetailLoader(fake, 20*time.Millisecond).LoadStream(context.Background(),
+		DetailTarget{RequestID: 8, SQLID: 98, SQLText: "select * from public.t"},
 		func(p DetailPatch) bool {
 			patches = append(patches, p)
 			return true
@@ -1608,7 +1613,7 @@ func TestDetailStageTimeoutDoesNotHideReadyEstimate(t *testing.T) {
 func TestDetailStopsWhenEmitterRejectsPatch(t *testing.T) {
 	fake := newOrderedDetailQueryer(dbcompat.KindOpenGauss)
 	var sends atomic.Int32
-	NewDetailLoader(fake).LoadStream(context.Background(),
+	newFixtureDetailLoader(fake).LoadStream(context.Background(),
 		DetailTarget{RequestID: 9, SQLID: 99, SQLText: "select 99"},
 		func(DetailPatch) bool { return sends.Add(1) < 2 })
 	if got := sends.Load(); got != 2 {
@@ -1624,7 +1629,7 @@ func TestDetailIssuedSQLIsReadOnlyAndBounded(t *testing.T) {
 		}
 		return []dbconn.Row{}
 	}
-	NewDetailLoader(fake).LoadStream(context.Background(),
+	newFixtureDetailLoader(fake).LoadStream(context.Background(),
 		DetailTarget{RequestID: 10, SQLID: 100, SQLText: "select * from t"},
 		func(DetailPatch) bool { return true })
 	for _, query := range fake.orderedQueries() {
@@ -1659,7 +1664,7 @@ func TestDetailUsesGaussDBLocalActiveSessionHistoryWhenLiveViewIsUnavailable(t *
 		case strings.Contains(query, "pg_attribute") &&
 			strings.Contains(query, "local_active_session_history"):
 			return rowsOfStrings(
-				"sample_time", "unique_query_id", "state", "event", "wait_status",
+				"sample_time", "unique_query_id", "state", "event", "wait_status", "db_name",
 			)
 		case strings.Contains(query, "FROM dbe_perf.local_active_session_history"):
 			return []dbconn.Row{{time.Now(), "active", "none", "none"}}
@@ -1667,7 +1672,7 @@ func TestDetailUsesGaussDBLocalActiveSessionHistoryWhenLiveViewIsUnavailable(t *
 			return []dbconn.Row{}
 		}
 	}
-	ash, notices := NewDetailLoader(fake).collectASHEvidence(context.Background(), 303)
+	ash, notices := newFixtureDetailLoader(fake).collectASHEvidence(context.Background(), 303)
 	if !ash.Available {
 		t.Fatalf("ASH unavailable, notices=%+v queries=%v", notices, fake.orderedQueries())
 	}
@@ -1710,14 +1715,14 @@ func TestDetailClassifiesNilPlanQueriesAsStageErrors(t *testing.T) {
 			return statementHistoryDetailColumns()
 		case strings.Contains(query, "SELECT query_plan FROM dbe_perf.statement_history"):
 			return nil
-		case query == "EXPLAIN select 1":
+		case query == "EXPLAIN (VERBOSE) select 1":
 			return nil
 		default:
 			return []dbconn.Row{}
 		}
 	}
 	var patches []DetailPatch
-	NewDetailLoader(fake).LoadStream(context.Background(),
+	newFixtureDetailLoader(fake).LoadStream(context.Background(),
 		DetailTarget{RequestID: 11, SQLID: 101, SQLText: "select 1"},
 		func(p DetailPatch) bool {
 			patches = append(patches, p)
@@ -1738,7 +1743,7 @@ func TestDetailClassifiesNilPlanQueriesAsStageErrors(t *testing.T) {
 func TestDetailCompletesPlanAndCatalogStagesWhenNoPlanExists(t *testing.T) {
 	fake := newOrderedDetailQueryer(dbcompat.KindOpenGauss)
 	var patches []DetailPatch
-	NewDetailLoader(fake).LoadStream(context.Background(),
+	newFixtureDetailLoader(fake).LoadStream(context.Background(),
 		DetailTarget{RequestID: 12, SQLID: 102},
 		func(p DetailPatch) bool {
 			patches = append(patches, p)
@@ -1793,13 +1798,13 @@ func TestDetailHistoryErrorDoesNotPolluteReadyEstimate(t *testing.T) {
 		switch {
 		case isStatementHistoryProbe(query):
 			return nil
-		case query == "EXPLAIN select 1":
+		case query == "EXPLAIN (VERBOSE) select 1":
 			return []dbconn.Row{{"Result  (cost=0.00..1.00 rows=1 width=4)"}}
 		default:
 			return []dbconn.Row{}
 		}
 	}
-	detail := NewDetailLoader(fake).Load(context.Background(), 103, "select 1")
+	detail := newFixtureDetailLoader(fake).Load(context.Background(), 103, "select 1")
 	if detail.Error != "" ||
 		detail.PlanQuality != PlanQualityExplain ||
 		detail.Stages[StageHistory].State != StageError {
@@ -1822,7 +1827,7 @@ func TestDetailCapturedNilIsErrorAndEmptyIsStale(t *testing.T) {
 			RepresentativePID: 1101, RepresentativeSessionID: "session-1101",
 		}
 		detail = NewLoadingDetail(target)
-		NewDetailLoader(fake).LoadStream(context.Background(), target, func(p DetailPatch) bool {
+		newFixtureDetailLoader(fake).LoadStream(context.Background(), target, func(p DetailPatch) bool {
 			MergeDetailPatch(&detail, p)
 			return true
 		})
@@ -1847,7 +1852,7 @@ func TestDetailRelocationNilIsErrorAndEmptyIsNoMatch(t *testing.T) {
 		}
 		target := DetailTarget{RequestID: 15, SQLID: 105, SQLText: "select 1"}
 		detail := NewLoadingDetail(target)
-		NewDetailLoader(fake).LoadStream(context.Background(), target, func(p DetailPatch) bool {
+		newFixtureDetailLoader(fake).LoadStream(context.Background(), target, func(p DetailPatch) bool {
 			MergeDetailPatch(&detail, p)
 			return true
 		})
@@ -1872,7 +1877,7 @@ func TestDetailRuntimeEvidenceNilIsErrorAndEmptyIsUnavailable(t *testing.T) {
 		}
 		target := DetailTarget{RequestID: 16, SQLID: 106, SQLText: "select 1"}
 		detail := NewLoadingDetail(target)
-		NewDetailLoader(fake).LoadStream(context.Background(), target, func(p DetailPatch) bool {
+		newFixtureDetailLoader(fake).LoadStream(context.Background(), target, func(p DetailPatch) bool {
 			MergeDetailPatch(&detail, p)
 			return true
 		})
@@ -1899,7 +1904,7 @@ func TestDetailHistoryCapabilityFailureDoesNotIssuePlanQuery(t *testing.T) {
 	}
 	target := DetailTarget{RequestID: 17, SQLID: 107, SQLText: "select 1"}
 	detail := NewLoadingDetail(target)
-	NewDetailLoader(fake).LoadStream(context.Background(), target, func(p DetailPatch) bool {
+	newFixtureDetailLoader(fake).LoadStream(context.Background(), target, func(p DetailPatch) bool {
 		MergeDetailPatch(&detail, p)
 		return true
 	})
@@ -1934,10 +1939,14 @@ func (f *catalogCoordinatorQueryer) QueryContext(ctx context.Context, query stri
 	f.queries = append(f.queries, query)
 	f.mu.Unlock()
 	switch {
+	case strings.Contains(query, "c.relname = 'meta_plan_cache'"):
+		return []dbconn.Row{{"gsbench"}}
+	case strings.Contains(query, `"gsbench"."meta_plan_cache"`):
+		return []dbconn.Row{{"Seq Scan on public.orders  (cost=0.00..10.00 rows=1 width=8)"}}
 	case strings.Contains(query, "pg_attribute") &&
 		strings.Contains(query, "statement_history"):
 		return rowsOfStrings(
-			"start_time", "unique_query_id", "query_plan", "cpu_time", "db_time",
+			"start_time", "unique_query_id", "query_plan", "cpu_time", "db_time", "db_name", "user_name",
 		)
 	case strings.Contains(query, "SELECT query_plan FROM dbe_perf.statement_history"):
 		select {
@@ -1958,14 +1967,14 @@ func (f *catalogCoordinatorQueryer) QueryContext(ctx context.Context, query stri
 		select {
 		case <-f.releaseASH:
 			return rowsOfStrings(
-				"sample_time", "unique_query_id", "state", "event", "wait_status",
+				"sample_time", "unique_query_id", "state", "event", "wait_status", "db_name",
 			)
 		case <-ctx.Done():
 			return nil
 		}
 	case strings.Contains(query, "FROM dbe_perf.local_active_session"):
 		return []dbconn.Row{{time.Now(), "active", "none", "none"}}
-	case query == "EXPLAIN select * from public.orders":
+	case query == "EXPLAIN (VERBOSE) select * from public.orders":
 		return []dbconn.Row{{"Seq Scan on public.orders  (cost=0.00..10.00 rows=1 width=8)"}}
 	default:
 		return []dbconn.Row{}
@@ -1994,7 +2003,7 @@ func waitForDetailPatch(
 
 func TestDetailCatalogLoadingTracksPlanAndEvidenceGenerations(t *testing.T) {
 	fake := newCatalogCoordinatorQueryer()
-	loader := NewDetailLoader(fake)
+	loader := newFixtureDetailLoader(fake)
 	var catalogCalls atomic.Int32
 	catalogStarted := make(chan int, 8)
 	loader.catalogDiagnose = func(
@@ -2103,7 +2112,11 @@ func (f *rejectAfterCatalogQueryer) QueryContext(ctx context.Context, query stri
 	f.queries = append(f.queries, query)
 	f.mu.Unlock()
 	switch {
-	case query == "EXPLAIN select * from public.orders":
+	case strings.Contains(query, "c.relname = 'meta_plan_cache'"):
+		return []dbconn.Row{{"gsbench"}}
+	case strings.Contains(query, `"gsbench"."meta_plan_cache"`):
+		return []dbconn.Row{{"Seq Scan on public.orders  (cost=0.00..10.00 rows=1 width=8)"}}
+	case query == "EXPLAIN (VERBOSE) select * from public.orders":
 		return []dbconn.Row{{"Seq Scan on public.orders  (cost=0.00..10.00 rows=1 width=8)"}}
 	case strings.Contains(query, "pg_attribute") &&
 		strings.Contains(query, "c.relname = 'pg_index'"):
@@ -2127,7 +2140,7 @@ func (f *rejectAfterCatalogQueryer) QueryContext(ctx context.Context, query stri
 
 func TestDetailEmitterRejectionCancelsStartedCatalog(t *testing.T) {
 	fake := newRejectAfterCatalogQueryer()
-	loader := NewDetailLoader(fake)
+	loader := newFixtureDetailLoader(fake)
 	var catalogLoading atomic.Bool
 	done := make(chan struct{})
 	go func() {
@@ -2159,7 +2172,7 @@ func TestDetailCatalogNilIsErrorAndEmptyIsNonError(t *testing.T) {
 		fake := newOrderedDetailQueryer(dbcompat.KindOpenGauss)
 		fake.respond = func(query string) []dbconn.Row {
 			switch {
-			case query == "EXPLAIN select * from public.orders":
+			case query == "EXPLAIN (VERBOSE) select * from public.orders":
 				return []dbconn.Row{{
 					"Seq Scan on public.orders  (cost=0.00..10.00 rows=1 width=8)",
 				}}
@@ -2170,7 +2183,7 @@ func TestDetailCatalogNilIsErrorAndEmptyIsNonError(t *testing.T) {
 				return []dbconn.Row{}
 			}
 		}
-		return NewDetailLoader(fake).Load(
+		return newFixtureDetailLoader(fake).Load(
 			context.Background(), 110, "select * from public.orders",
 		)
 	}
@@ -2205,7 +2218,7 @@ func (f *blockingHistoryProbeQueryer) QueryContext(
 		<-ctx.Done()
 		return nil
 	}
-	if query == "EXPLAIN select 1" {
+	if query == "EXPLAIN (VERBOSE) select 1" {
 		return []dbconn.Row{{"Result  (cost=0.00..1.00 rows=1 width=4)"}}
 	}
 	return []dbconn.Row{}
@@ -2217,7 +2230,7 @@ func TestDetailHistoryCapabilityProbeTimeoutStaysTimeout(t *testing.T) {
 	}
 	target := DetailTarget{RequestID: 20, SQLID: 111, SQLText: "select 1"}
 	detail := NewLoadingDetail(target)
-	NewDetailLoader(fake, 20*time.Millisecond).LoadStream(
+	newFixtureDetailLoader(fake, 20*time.Millisecond).LoadStream(
 		context.Background(), target, func(p DetailPatch) bool {
 			MergeDetailPatch(&detail, p)
 			return true
@@ -2246,7 +2259,7 @@ func (f *blockingASHProbeQueryer) QueryContext(
 		<-ctx.Done()
 		return nil
 	}
-	if query == "EXPLAIN select 1" {
+	if query == "EXPLAIN (VERBOSE) select 1" {
 		return []dbconn.Row{{"Result  (cost=0.00..1.00 rows=1 width=4)"}}
 	}
 	return []dbconn.Row{}
@@ -2258,7 +2271,7 @@ func TestDetailASHCapabilityProbeTimeoutStaysTimeout(t *testing.T) {
 	}
 	target := DetailTarget{RequestID: 21, SQLID: 112, SQLText: "select 1"}
 	detail := NewLoadingDetail(target)
-	NewDetailLoader(fake, 20*time.Millisecond).LoadStream(
+	newFixtureDetailLoader(fake, 20*time.Millisecond).LoadStream(
 		context.Background(), target, func(p DetailPatch) bool {
 			MergeDetailPatch(&detail, p)
 			return true
@@ -2286,7 +2299,7 @@ func (f *blockingCatalogProbeQueryer) QueryContext(
 		<-ctx.Done()
 		return nil
 	}
-	if query == "EXPLAIN select * from public.orders" {
+	if query == "EXPLAIN (VERBOSE) select * from public.orders" {
 		return []dbconn.Row{{
 			"Seq Scan on public.orders  (cost=0.00..10.00 rows=1 width=8)",
 		}}
@@ -2298,7 +2311,7 @@ func TestDetailCatalogCapabilityProbeTimeoutStaysTimeout(t *testing.T) {
 	fake := &blockingCatalogProbeQueryer{
 		orderedDetailQueryer: newOrderedDetailQueryer(dbcompat.KindOpenGauss),
 	}
-	detail := NewDetailLoader(fake, 20*time.Millisecond).Load(
+	detail := newFixtureDetailLoader(fake, 20*time.Millisecond).Load(
 		context.Background(), 113, "select * from public.orders",
 	)
 	if detail.PlanQuality != PlanQualityExplain ||
@@ -2321,7 +2334,7 @@ func (f *multiTableCatalogQueryer) QueryContext(
 	f.queries = append(f.queries, query)
 	f.mu.Unlock()
 	switch {
-	case query == "EXPLAIN select * from public.first_table union all select * from public.second_table":
+	case query == "EXPLAIN (VERBOSE) select * from public.first_table union all select * from public.second_table":
 		return []dbconn.Row{{
 			"Append  (cost=0.00..30.00 rows=2 width=8)\n" +
 				"  ->  Seq Scan on public.first_table  (cost=0.00..10.00 rows=1 width=8)\n" +
@@ -2357,7 +2370,7 @@ func runMultiTableCatalogDetail(
 	if timeoutSecond {
 		timeout = 20 * time.Millisecond
 	}
-	return NewDetailLoader(fake, timeout).Load(
+	return newFixtureDetailLoader(fake, timeout).Load(
 		context.Background(),
 		114,
 		"select * from public.first_table union all select * from public.second_table",
@@ -2386,7 +2399,7 @@ func TestDetailCatalogClearsPartialTablesWhenLaterTableTimesOut(t *testing.T) {
 
 func TestDetailCatalogLoadingClearsPreviousGenerationTables(t *testing.T) {
 	fake := newCatalogCoordinatorQueryer()
-	loader := NewDetailLoader(fake)
+	loader := newFixtureDetailLoader(fake)
 	var calls atomic.Int32
 	secondCatalogStarted := make(chan struct{})
 	loader.catalogDiagnose = func(

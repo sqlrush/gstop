@@ -51,6 +51,9 @@ func (a *App) buildEmergency(deps monitor.Deps) {
 // otherwise the same PlanChange instance runs in observation-only mode for the
 // independent health dashboard.
 func (a *App) afterMonitorRefresh() {
+	if a.emergency == nil && a.healthCollector == nil {
+		return
+	}
 	snapshot := a.buildSnapshot()
 	if a.healthCollector != nil {
 		a.healthCollector.RefreshFast()
@@ -77,13 +80,21 @@ func (a *App) afterMonitorRefresh() {
 // buildSnapshot assembles the current monitor values and full session set for the
 // scenarios, replacing the Python monitors_value dict + full_session.
 func (a *App) buildSnapshot() emergency.Snapshot {
-	return emergency.Snapshot{
-		DB:       a.dbMon.MonitorValues(),
-		OS:       a.osMon.MonitorValues(),
-		Instance: a.insMon.MonitorValues(),
-		Memory:   a.memoryPanels(),
-		Session:  a.session.Session(),
+	snapshot := emergency.Snapshot{Memory: a.memoryPanels()}
+	maxAge := 2 * a.interval()
+	if a.dbMon.RefreshState().Usable(maxAge) {
+		snapshot.DB = a.dbMon.MonitorValues()
 	}
+	if a.osMon.RefreshState().Usable(maxAge) {
+		snapshot.OS = a.osMon.MonitorValues()
+	}
+	if a.insMon.RefreshState().Usable(maxAge) {
+		snapshot.Instance = a.insMon.MonitorValues()
+	}
+	if a.session.RefreshState().Usable(maxAge) {
+		snapshot.Session = a.session.Session()
+	}
+	return snapshot
 }
 
 // memoryPanels converts the memory dashboard's panels into the emergency form, or
@@ -92,10 +103,21 @@ func (a *App) memoryPanels() []emergency.MemPanel {
 	if a.memory == nil {
 		return nil
 	}
+	seconds := a.cfg.GetInt("main.dynamic_mem_interval", 60)
+	if seconds <= 0 {
+		seconds = 60
+	}
+	if !a.memory.RefreshState().Usable(2 * time.Duration(seconds) * time.Second) {
+		return nil
+	}
 	panels := a.memory.GetPanels()
+	detailsVisible := a.memory.DetailsVisible()
 	out := make([]emergency.MemPanel, len(panels))
 	for i, p := range panels {
 		out[i] = emergency.MemPanel{Title: p.Title, Header: p.Header, Width: p.Width, Value: p.Value}
+		if i > 0 && !detailsVisible {
+			out[i].Value = nil
+		}
 	}
 	return out
 }

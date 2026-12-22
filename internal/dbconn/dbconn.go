@@ -18,15 +18,11 @@ import (
 	"sync"
 	"time"
 
-	_ "gitcode.com/opengauss/openGauss-connector-go-pq" // registers the "opengauss" driver
-
 	"gstop/internal/config"
 	"gstop/internal/dbcompat"
 	"gstop/internal/logging"
 	"gstop/internal/timing"
 )
-
-const driverName = "opengauss"
 
 // maxPoolConns intentionally preserves the original gstop gateway semantics:
 // every resident monitor shares one physical database connection. In
@@ -39,15 +35,17 @@ const maxPoolConns = 1
 
 // DB is the shared database gateway. It is safe for concurrent use.
 type DB struct {
-	cfg    *config.Config
-	logger *logging.Logger
-	now    func() time.Time
-	ctx    context.Context
-	cancel context.CancelFunc
+	cfg        *config.Config
+	logger     *logging.Logger
+	now        func() time.Time
+	ctx        context.Context
+	cancel     context.CancelFunc
+	statements statementCache
 
 	mu                  sync.Mutex
-	viewProfileMu       sync.Mutex
+	viewProfileMu       contextMutex
 	pool                *sql.DB
+	connecting          chan struct{}
 	healthy             bool
 	lastAttempt         time.Time
 	kind                dbcompat.Kind
@@ -67,17 +65,18 @@ func New(cfg *config.Config, logger *logging.Logger) *DB {
 // the process-wide cancellation used by q. A non-positive value falls back to
 // the safe default instead of disabling the guard accidentally.
 func (d *DB) operationContext(parents ...context.Context) (context.Context, context.CancelFunc) {
-	base, cancelBase := context.WithCancel(d.ctx)
-	stopParent := func() bool { return false }
+	parent := context.Background()
 	if len(parents) > 0 && parents[0] != nil {
-		stopParent = context.AfterFunc(parents[0], cancelBase)
-		if parents[0].Err() != nil {
-			cancelBase()
-		}
+		parent = parents[0]
+	}
+	base, cancelBase := context.WithCancel(parent)
+	stopGlobal := context.AfterFunc(d.ctx, cancelBase)
+	if d.ctx.Err() != nil {
+		cancelBase()
 	}
 	ctx, cancelTimeout := context.WithTimeout(base, config.CollectTimeout(d.cfg))
 	return ctx, func() {
-		stopParent()
+		stopGlobal()
 		cancelTimeout()
 		cancelBase()
 	}
@@ -93,39 +92,73 @@ func (d *DB) slowThreshold() time.Duration {
 }
 
 // ensure returns a usable pool or nil. It enforces the one-attempt-per-second
-// reconnect throttle. The caller must hold d.mu.
+// reconnect throttle. No network operation runs while d.mu is held. Concurrent
+// callers wait for the same initialization attempt with their own cancellation.
 func (d *DB) ensure(ctx context.Context) *sql.DB {
+	d.mu.Lock()
+	if ctx.Err() != nil || d.ctx.Err() != nil {
+		d.mu.Unlock()
+		return nil
+	}
 	if d.pool != nil && d.healthy {
-		return d.pool
+		pool := d.pool
+		d.mu.Unlock()
+		return pool
+	}
+	if ready := d.connecting; ready != nil {
+		d.mu.Unlock()
+		select {
+		case <-ready:
+			return d.ensure(ctx)
+		case <-ctx.Done():
+			return nil
+		}
 	}
 	if !d.lastAttempt.IsZero() && d.now().Sub(d.lastAttempt) <= time.Second {
+		d.mu.Unlock()
 		return nil
 	}
 	d.lastAttempt = d.now()
+	ready := make(chan struct{})
+	d.connecting = ready
+	pool := d.pool
+	d.mu.Unlock()
 
-	if d.pool == nil {
-		pool, err := sql.Open(driverName, d.databaseDSN(d.cfg.GetString("main.database", "postgres")))
-		if err != nil {
-			d.logger.Error("open database failed: %v", err)
-			return nil
-		}
+	var err error
+	if pool == nil {
+		pool, err = openPool(d.ctx, d.databaseDSN(d.cfg.GetString("main.database", "postgres")), config.CollectTimeout(d.cfg))
 		// The Python implementation shared one psycopg connection across the
 		// monitor threads. Keep one physical connection here as well; database/sql
 		// safely serialises concurrent callers and honours their contexts while
 		// they wait.
-		pool.SetMaxOpenConns(maxPoolConns)
-		pool.SetMaxIdleConns(maxPoolConns)
-		d.pool = pool
+		if err == nil {
+			pool.SetMaxOpenConns(maxPoolConns)
+			pool.SetMaxIdleConns(maxPoolConns)
+		}
 	}
-	if err := d.pool.PingContext(ctx); err != nil {
-		d.logger.Error("database ping failed: %v", err)
-		if !isContextError(err) {
-			d.healthy = false
+	if err == nil {
+		err = pool.PingContext(ctx)
+	}
+	d.mu.Lock()
+	closed := d.ctx.Err() != nil
+	if !closed {
+		d.pool = pool
+		d.healthy = err == nil
+	}
+	d.connecting = nil
+	close(ready)
+	d.mu.Unlock()
+	if closed {
+		if pool != nil {
+			_ = pool.Close()
 		}
 		return nil
 	}
-	d.healthy = true
-	return d.pool
+	if err != nil {
+		d.logger.Error("database connection failed: %v", err)
+		return nil
+	}
+	return pool
 }
 
 // markUnhealthy forces a reconnect (subject to the throttle) on the next call.
@@ -182,6 +215,26 @@ func (d *DB) Query(query string) []Row {
 // QueryContext is Query with an additional caller deadline. The effective
 // lifetime is the earliest of the caller, collect_timeout, and global q cancel.
 func (d *DB) QueryContext(parent context.Context, query string) []Row {
+	ctx, cancel := d.operationContext(parent)
+	defer cancel()
+	if ctx.Err() != nil {
+		return nil
+	}
+	interval := d.cfg.GetInt("main.interval", 3)
+	if interval <= 0 {
+		interval = 3
+	}
+	if rows, handled := d.statements.query(ctx, query, time.Duration(interval)*time.Second, d.queryUncachedContext); handled {
+		return rows
+	}
+	return d.queryUncachedContext(ctx, query)
+}
+
+// BeginStatisticsCycle starts the shared sample for one scheduler cadence.
+// It is a bounded state update and never performs network I/O.
+func (d *DB) BeginStatisticsCycle() { d.statements.beginCycle() }
+
+func (d *DB) queryUncachedContext(parent context.Context, query string) []Row {
 	var out []Row
 	timing.LogSlow(d.logger, "query", query, d.slowThreshold(), func() {
 		out = d.doQuery(parent, query)
@@ -199,9 +252,7 @@ func (d *DB) doQuery(parent context.Context, query string) []Row {
 		return firstError(ctx.Err(), fallback)
 	}
 
-	d.mu.Lock()
 	pool := d.ensure(ctx)
-	d.mu.Unlock()
 	if pool == nil {
 		if ctx.Err() != nil {
 			d.logContextFailure("query", query, contextFailure(nil))
@@ -250,9 +301,7 @@ func (d *DB) NoReturn(query string) bool {
 	timing.LogSlow(d.logger, "query", query, d.slowThreshold(), func() {
 		ctx, cancel := d.operationContext()
 		defer cancel()
-		d.mu.Lock()
 		pool := d.ensure(ctx)
-		d.mu.Unlock()
 		if pool == nil {
 			if ctx.Err() != nil {
 				d.logContextFailure("query", query, ctx.Err())
@@ -283,9 +332,7 @@ func (d *DB) ExecuteOnUserDB(query string) map[string][]Row {
 	ctx, cancel := d.operationContext()
 	defer cancel()
 
-	d.mu.Lock()
 	pool := d.ensure(ctx)
-	d.mu.Unlock()
 	if pool == nil {
 		if ctx.Err() != nil {
 			d.logContextFailure("cross-database query", query, ctx.Err())
@@ -328,7 +375,7 @@ func (d *DB) ExecuteOnUserDB(query string) map[string][]Row {
 }
 
 func (d *DB) queryOnDatabase(ctx context.Context, database, query string) []Row {
-	pool, err := sql.Open(driverName, d.databaseDSN(database))
+	pool, err := openPool(d.ctx, d.databaseDSN(database), config.CollectTimeout(d.cfg))
 	if err != nil {
 		d.logger.Warning("Create connection to database %s failed: %v", database, err)
 		return nil
@@ -353,6 +400,53 @@ func (d *DB) queryOnDatabase(ctx context.Context, database, query string) []Row 
 			return nil
 		}
 		d.logger.Error("Scan query '%s' in database '%s' failed: %v", query, database, err)
+		return nil
+	}
+	return out
+}
+
+// QueryOnDatabaseContext reads from the requested database, sharing the primary
+// pool when possible and bounding short-lived cross-database connections by the
+// same caller, collection and global cancellation limits.
+func (d *DB) QueryOnDatabaseContext(parent context.Context, database, query string) []Row {
+	if database == d.cfg.GetString("main.database", "postgres") {
+		return d.QueryContext(parent, query)
+	}
+	ctx, cancel := d.operationContext(parent)
+	defer cancel()
+	return d.queryOnDatabase(ctx, database, query)
+}
+
+// QueryOnDatabaseReadOnlyContext uses a dedicated connection and a real
+// read-only transaction, for opt-in diagnostic queries such as replanning.
+// The caller budget covers startup, query consumption, rollback and cleanup.
+func (d *DB) QueryOnDatabaseReadOnlyContext(parent context.Context, database, query string) []Row {
+	ctx, cancel := d.operationContext(parent)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	pool, err := openPool(d.ctx, d.databaseDSN(database), time.Until(deadline))
+	if err != nil {
+		d.logger.Warning("Create read-only connection to database %s failed: %v", database, err)
+		return nil
+	}
+	defer pool.Close()
+	pool.SetMaxOpenConns(1)
+	tx, err := pool.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		d.logger.Warning("Begin read-only transaction in database %s failed: %v", database, err)
+		return nil
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, query)
+	if err != nil {
+		d.logger.Warning("Read-only query in database %s failed: %v", database, err)
+		return nil
+	}
+	out, scanErr := scanRows(rows)
+	closeErr := rows.Close()
+	rollbackErr := tx.Rollback()
+	if err := firstError(scanErr, firstError(closeErr, rollbackErr)); err != nil {
+		d.logger.Warning("Read-only query cleanup in database %s failed: %v", database, err)
 		return nil
 	}
 	return out

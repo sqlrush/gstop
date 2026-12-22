@@ -71,6 +71,13 @@ type RefreshState struct {
 	Error       string
 }
 
+// Usable distinguishes intentionally cached recent samples from failed or
+// stalled collections before values are persisted or used for new alarms.
+func (s RefreshState) Usable(maxAge time.Duration) bool {
+	return (s.Phase == RefreshFresh || s.Phase == RefreshRefreshing) &&
+		!s.LastSuccess.IsZero() && time.Since(s.LastSuccess) <= maxAge
+}
+
 // ResultContextMonitor refreshes under a deadline and reports the collection
 // result to the scheduler.
 type ResultContextMonitor interface {

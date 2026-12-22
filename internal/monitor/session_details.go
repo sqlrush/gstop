@@ -117,92 +117,90 @@ func (m *SessionMonitor) drawDetailMenu(w *lineWriter, lockHolder string) {
 func (m *SessionMonitor) handleDetailKey(screen *tui.Screen, key tui.Key, row model.SessionRow, sessionPID any, sqlIDs []any, lockHolder string, w *lineWriter) bool {
 	support := m.deps.Cfg.GetBool("main.support_terminate", false)
 	sessionID := row.Get(model.SIdxSessionID)
-	sqlID, _ := sInt64(row.Get(model.SIdxSQLID))
 	confirmY := m.beginY + w.y
+	quit := false
+	onQuit := func() { quit = true }
 
 	switch {
 	case key.IsRune('1'):
-		m.printDetailSQLText(screen, sessionID)
+		return m.printDetailSQLText(screen, sessionID)
 	case key.IsRune('2'):
-		m.printExecutePlan(screen, row)
+		return m.printExecutePlan(screen, row)
 	case key.IsRune('3') && support:
-		if tui.TerminateConfirmPassed(screen, 0, confirmY) {
-			m.terminateSession(sessionPID, sessionID)
+		if tui.TerminateConfirmTarget(screen, 0, confirmY, sessionIdentityLabel(row), onQuit) {
+			m.terminateSessionRows([]model.SessionRow{row}, 0)
 		}
 	case key.IsRune('4') && support:
-		m.terminatePartSameSQLID(screen, sqlID, confirmY)
+		return m.terminateSameSQLID(screen, row, confirmY, true)
 	case key.IsRune('5') && support:
-		m.terminateAllSameSQLID(screen, sqlID, confirmY)
+		return m.terminateSameSQLID(screen, row, confirmY, false)
 	case key.IsRune('6') && support && lockHolder != "":
-		if tui.TerminateConfirmPassed(screen, 0, confirmY) {
-			m.terminateBlockerSession(sessionPID, lockHolder)
+		blocker, found := m.sessionRowByPID(lockHolder)
+		if found && tui.TerminateConfirmTarget(screen, 0, confirmY, "BLOCKER: "+sessionIdentityLabel(blocker), onQuit) {
+			m.terminateBlockerSession(row, blocker)
 		}
 	case key.IsRune('7') && lockHolder != "":
-		m.printBlockTreeSQL(screen, sqlIDs, confirmY)
+		return m.printBlockTreeSQL(screen, sqlIDs, confirmY)
 	default:
 		return true
 	}
-	return false
+	return quit
 }
 
-// terminatePartSameSQLID kills up to a user-supplied number of sessions sharing
-// the SQL id.
-func (m *SessionMonitor) terminatePartSameSQLID(screen *tui.Screen, sqlID int64, confirmY int) {
+// terminateSameSQLID confirms an immutable set of sessions sharing the selected
+// SQL id. The returned quit flag unwinds every enclosing detail overlay.
+func (m *SessionMonitor) terminateSameSQLID(screen *tui.Screen, selected model.SessionRow, confirmY int, limited bool) bool {
+	sqlID, _ := sInt64(selected.Get(model.SIdxSQLID))
 	if sqlID == 0 {
 		m.deps.Logger.Error("Cannot terminate the sessions with SQL ID is 0")
-		return
+		return false
 	}
-	if !tui.TerminateConfirmPassed(screen, 0, confirmY) {
-		return
+	rows := m.sessionsWithSQLID(sqlID)
+	quit := false
+	onQuit := func() { quit = true }
+	if limited {
+		screen.SetString(0, confirmY, "Number of snapshot sessions to terminate: ", model.Normal)
+		screen.Show()
+		n := tui.GetInputNumber(screen, 42, confirmY, onQuit)
+		if quit || n <= 0 {
+			return quit
+		}
+		if n < len(rows) {
+			rows = rows[:n]
+		}
 	}
-	n := tui.GetInputNumber(screen, 44, confirmY)
-	if n <= 0 {
-		return
+	label := fmt.Sprintf("%s; terminate %d snapshot sessions with SQL ID %d", sessionIdentityLabel(selected), len(rows), sqlID)
+	if len(rows) == 0 || !tui.TerminateConfirmTarget(screen, 0, confirmY, label, onQuit) {
+		return quit
 	}
-	block, err := model.TerminateLimitedSessions(fmtInt64(sqlID), n)
-	if err != nil {
-		m.deps.Logger.Error("build terminate block failed: %v", err)
-		return
-	}
-	m.deps.DB.NoReturn(block)
-}
-
-// terminateAllSameSQLID kills every session sharing the SQL id.
-func (m *SessionMonitor) terminateAllSameSQLID(screen *tui.Screen, sqlID int64, confirmY int) {
-	if sqlID == 0 {
-		m.deps.Logger.Error("Cannot terminate the sessions with SQL ID is 0")
-		return
-	}
-	if !tui.TerminateConfirmPassed(screen, 0, confirmY) {
-		return
-	}
-	block, err := model.TerminateUnlimitedSessions(fmtInt64(sqlID))
-	if err != nil {
-		m.deps.Logger.Error("build terminate block failed: %v", err)
-		return
-	}
-	m.deps.DB.NoReturn(block)
+	m.terminateSessionRows(rows, sqlID)
+	return quit
 }
 
 // printBlockTreeSQL prompts for a block-tree entry number and prints that
 // session's full SQL text.
-func (m *SessionMonitor) printBlockTreeSQL(screen *tui.Screen, sqlIDs []any, confirmY int) {
-	n := tui.GetInputNumber(screen, 22, confirmY)
-	if n >= 0 && n < len(sqlIDs) {
-		m.printDetailSQLText(screen, sqlIDs[n])
+func (m *SessionMonitor) printBlockTreeSQL(screen *tui.Screen, sqlIDs []any, confirmY int) bool {
+	quit := false
+	n := tui.GetInputNumber(screen, 22, confirmY, func() { quit = true })
+	if quit {
+		return true
 	}
+	if n >= 0 && n < len(sqlIDs) {
+		return m.printDetailSQLText(screen, sqlIDs[n])
+	}
+	return false
 }
 
 // printExecutePlan shows the runtime and history execution plans in an overlay.
 // Port of print_execute_plan.
-func (m *SessionMonitor) printExecutePlan(screen *tui.Screen, row model.SessionRow) {
+func (m *SessionMonitor) printExecutePlan(screen *tui.Screen, row model.SessionRow) bool {
 	pad := tui.NewPad(m.height+detailsExtraRows, m.width)
 	w := &lineWriter{pad: pad, y: 0, height: m.height + detailsExtraRows}
 	header := "SESSION DETAILS"
 	w.line(header+strings.Repeat(" ", max0(m.width-1-len(header))), model.Style{Pair: model.PairReverse})
 
 	w.line("[THE RUNTIME PLAN]", model.Normal)
-	m.appendRuntimePlan(w, row)
+	m.appendRuntimePlan(w, row, m.deps.DB.Kind())
 	w.line("[THE STATEMENT HISTORY PLAN]", model.Normal)
 	sqlID, _ := sInt64(row.Get(model.SIdxSQLID))
 	if sqlID != 0 {
@@ -214,84 +212,51 @@ func (m *SessionMonitor) printExecutePlan(screen *tui.Screen, row model.SessionR
 	w.line("Press any key to continue...", model.Normal)
 	pad.Blit(screen.Raw(), m.beginX, m.beginY)
 	screen.Show()
-	screen.GetKey(tui.BlockForever)
+	key, _ := screen.GetKey(tui.BlockForever)
 	screen.FlushInput()
+	return key.IsRune('q')
 }
 
 // appendRuntimePlan writes the live runtime plan. On GaussDB it uses
 // gs_get_explain(pid) (the actual plan of the running thread). openGauss has no
-// such function, so it falls back to EXPLAIN of the session's current SQL — a
-// re-planned estimate, not the exact running instance — matching the
-// self-adaptive routing in internal/dbcompat.
-func (m *SessionMonitor) appendRuntimePlan(w *lineWriter, row model.SessionRow) {
-	query, active := m.validatedActiveQuery(row)
+// such function, so this view directs the operator to recorded history without
+// replanning the selected SQL.
+func (m *SessionMonitor) appendRuntimePlan(w *lineWriter, row model.SessionRow, kind dbcompat.Kind) {
+	if !dbcompat.SupportsGsGetExplain(kind) {
+		w.line("Runtime plan unavailable on openGauss; use recorded history below.", model.Normal)
+		return
+	}
+	_, active := m.validatedActiveQuery(row)
 	if !active {
 		w.line("The selected PID/session/SQL tuple is no longer active; runtime plan skipped.", model.Normal)
 		return
 	}
 	sessionPID := row.Get(model.SIdxPID)
-	if dbcompat.SupportsGsGetExplain(m.deps.DB.Kind()) {
-		if pid, ok := sInt64(sessionPID); ok && pid != 0 {
-			m.appendPlan(w, fmt.Sprintf("SELECT * FROM gs_get_explain(%d);", pid), "No recorded query plan in gs_get_explain().")
-		}
-		return
+	if pid, ok := sInt64(sessionPID); ok && pid != 0 {
+		m.appendPlan(w, fmt.Sprintf("SELECT * FROM gs_get_explain(%d);", pid), "No recorded query plan in gs_get_explain().")
 	}
-	w.line("(gs_get_explain is GaussDB-only; showing an EXPLAIN estimate of the current SQL)", model.Normal)
-	if strings.TrimSpace(query) == "" {
-		w.line("No active SQL to explain.", model.Normal)
-		return
-	}
-	m.appendExplain(w, query)
 }
 
 // validatedActiveQuery rechecks the complete selected identity immediately
 // before runtime-plan lookup. This prevents PID reuse from showing the plan or
 // SQL text of a different session after the user entered the details panel.
 func (m *SessionMonitor) validatedActiveQuery(row model.SessionRow) (string, bool) {
-	pid, pidOK := sInt64(row.Get(model.SIdxPID))
+	identity, identityOK := sessionIdentityPredicate(row)
 	sqlID, sqlIDOK := sInt64(row.Get(model.SIdxSQLID))
-	sessionID := model.DisplayValue(row.Get(model.SIdxSessionID))
-	if !pidOK || pid == 0 || !sqlIDOK || sqlID == 0 || sessionID == "" {
+	if !identityOK || !sqlIDOK || sqlID == 0 {
 		return "", false
 	}
-	sessionLiteral := strings.ReplaceAll(sessionID, "'", "''")
 	validation := fmt.Sprintf(
 		"SELECT query FROM pg_stat_activity WHERE state = 'active'"+
-			" AND pid = %d AND sessionid::text = '%s'"+
+			" AND (%s)"+
 			" AND unique_sql_id = %d LIMIT 1;",
-		pid, sessionLiteral, sqlID,
+		identity, sqlID,
 	)
 	rows := m.query(context.Background(), validation)
-	if len(rows) != 1 {
+	if len(rows) != 1 || len(rows[0]) != 1 {
 		return "", false
 	}
 	return rows[0].Str(0), true
-}
-
-// appendExplain runs EXPLAIN (plan only, no execution — read-only safe) on the
-// query and writes up to 20 plan lines, degrading gracefully when the statement
-// cannot be planned standalone (e.g. it uses bind parameters).
-func (m *SessionMonitor) appendExplain(w *lineWriter, query string) {
-	stmt, err := dbcompat.SafeExplainStatement(query)
-	if err != nil {
-		w.line(err.Error(), model.Normal)
-		return
-	}
-	rows := m.deps.DB.Query("EXPLAIN " + stmt)
-	if rows == nil {
-		w.line("EXPLAIN failed (the statement may use bind parameters or be a utility command).", model.Normal)
-		return
-	}
-	if len(rows) == 0 {
-		w.line("No plan returned.", model.Normal)
-		return
-	}
-	for i, row := range rows {
-		if i >= 20 {
-			break
-		}
-		w.line(row.Str(0), model.Normal)
-	}
 }
 
 // fullQueryByPID returns the full (untruncated) query text of the session with
@@ -303,7 +268,7 @@ func (m *SessionMonitor) fullQueryByPID(pid any) string {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, row := range m.currSessResult {
+	for _, row := range m.rawSessionRowsLocked() {
 		if p, ok := row.Int(0); ok && p == target {
 			return row.Str(5)
 		}
@@ -332,7 +297,7 @@ func (m *SessionMonitor) appendPlan(w *lineWriter, query, fallback string) {
 
 // printDetailSQLText shows a session's full SQL text in an overlay. Port of
 // print_detail_sql_text.
-func (m *SessionMonitor) printDetailSQLText(screen *tui.Screen, sessionID any) {
+func (m *SessionMonitor) printDetailSQLText(screen *tui.Screen, sessionID any) bool {
 	pad := tui.NewPad(m.height+detailsExtraRows, m.width)
 	w := &lineWriter{pad: pad, y: 0, height: m.height + detailsExtraRows}
 	header := "SESSION DETAILS"
@@ -348,8 +313,9 @@ func (m *SessionMonitor) printDetailSQLText(screen *tui.Screen, sessionID any) {
 	w.line("Press any key to continue...", model.Normal)
 	pad.Blit(screen.Raw(), m.beginX, m.beginY)
 	screen.Show()
-	screen.GetKey(tui.BlockForever)
+	key, _ := screen.GetKey(tui.BlockForever)
 	screen.FlushInput()
+	return key.IsRune('q')
 }
 
 // sqlFullTextBySessionID returns the full query text for a session id from the
@@ -358,7 +324,7 @@ func (m *SessionMonitor) sqlFullTextBySessionID(sessionID any) string {
 	target := model.DisplayValue(sessionID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, row := range m.currSessResult {
+	for _, row := range m.rawSessionRowsLocked() {
 		if row.Str(3) == target {
 			return row.Str(5)
 		}
@@ -375,7 +341,7 @@ func (m *SessionMonitor) sqlTextByPID(pid any) string {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, row := range m.values {
+	for _, row := range m.viewRowsLocked() {
 		if p, ok := sInt64(row.Get(model.SIdxPID)); ok && p == target {
 			return row.Display(model.SIdxSQL)
 		}

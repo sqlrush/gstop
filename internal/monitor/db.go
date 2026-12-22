@@ -50,6 +50,7 @@ type DBMonitor struct {
 	version     string
 	user        string
 	pcache      string
+	dynamic     string
 	primaryNode string
 	counter     int
 
@@ -67,6 +68,7 @@ type dbRefreshState struct {
 	version     string
 	user        string
 	pcache      string
+	dynamic     string
 	primaryNode string
 	busy        busyResult
 	lastBusy    []busyResult
@@ -76,6 +78,7 @@ type dbRefreshCommit struct {
 	publishDBInfo bool
 	dbInfo        model.DBInfoSnapshot
 	commitPcache  bool
+	commitDynamic bool
 }
 
 // NewDBMonitor builds the database panel.
@@ -137,6 +140,9 @@ func (m *DBMonitor) RefreshWithContext(ctx context.Context) error {
 	if m.dbInfo != nil {
 		commit.publishDBInfo = true
 		commit.dbInfo = m.dbInfo.Snapshot()
+		if m.deps.Cfg.GetBool("main.daemon", false) {
+			commit.dbInfo.Role = "unknown"
+		}
 	}
 	published := false
 	defer func() {
@@ -175,6 +181,9 @@ func (m *DBMonitor) RefreshWithContext(ctx context.Context) error {
 	if commit.commitPcache {
 		m.deps.Health.CommitMemoryRefresh("pcache")
 	}
+	if commit.commitDynamic {
+		m.deps.Health.CommitMemoryRefresh("db_dyn")
+	}
 	m.mu.Unlock()
 	published = true
 	return nil
@@ -183,7 +192,7 @@ func (m *DBMonitor) RefreshWithContext(ctx context.Context) error {
 func (m *DBMonitor) captureRefreshState() dbRefreshState {
 	state := dbRefreshState{
 		counter: m.counter, version: m.version, user: m.user,
-		pcache: m.pcache, primaryNode: m.primaryNode, busy: m.busy,
+		pcache: m.pcache, dynamic: m.dynamic, primaryNode: m.primaryNode, busy: m.busy,
 		lastBusy: append([]busyResult(nil), m.lastBusy...),
 	}
 	return state
@@ -192,6 +201,7 @@ func (m *DBMonitor) captureRefreshState() dbRefreshState {
 func (m *DBMonitor) restoreRefreshState(saved dbRefreshState) {
 	m.counter, m.version, m.user = saved.counter, saved.version, saved.user
 	m.pcache, m.primaryNode, m.busy = saved.pcache, saved.primaryNode, saved.busy
+	m.dynamic = saved.dynamic
 	m.lastBusy = append(m.lastBusy[:0], saved.lastBusy...)
 }
 
@@ -208,11 +218,14 @@ func (m *DBMonitor) shortCircuit(i int, item string, tmp []string) bool {
 	case i == 2:
 		tmp[i] = time.Now().Format("2006-01-02 15:04:05")
 		return true
+	case (item == "PRI" || item == "d") && m.deps.Cfg.GetBool("main.daemon", false):
+		tmp[i] = "N/A"
+		return true
 	case item == "PRI" && m.primaryNode != "" && m.counter <= priRefreshEvery:
 		tmp[i] = m.primaryNode
 		return true
 	case item == "MB pcache":
-		if !m.deps.Cfg.GetBool("main.dynamic_mem_enable", false) {
+		if !m.deps.Cfg.GetBool("main.dynamic_mem_enable", false) || m.deps.Cfg.GetBool("main.daemon", false) {
 			tmp[i] = "0"
 			return true
 		}
@@ -221,8 +234,12 @@ func (m *DBMonitor) shortCircuit(i int, item string, tmp []string) bool {
 			return true
 		}
 	case item == "MB dyn":
-		if !m.deps.Cfg.GetBool("main.dynamic_mem_enable", false) {
+		if !m.deps.Cfg.GetBool("main.dynamic_mem_enable", false) || m.deps.Cfg.GetBool("main.daemon", false) {
 			tmp[i] = "0"
+			return true
+		}
+		if !m.deps.Health.CanRefreshMemory("db_dyn") {
+			tmp[i] = m.dynamic
 			return true
 		}
 	}
@@ -238,6 +255,16 @@ func (m *DBMonitor) phaseQuery(ctx context.Context, i int, item string) (string,
 	rows := m.query(ctx, m.methods[i])
 	if rows == nil {
 		return "", false
+	}
+	// SUM(usedsize) is NULL when no CachedPlanSource contexts exist.
+	if item == "MB pcache" && len(rows) == 1 && len(rows[0]) == 1 && rows[0].IsNull(0) {
+		return "0", true
+	}
+	if item == "MB dyn" || item == "MB pcache" {
+		if len(rows) != 1 || len(rows[0]) != 1 || !validMemoryValue(rows[0].Col(0)) {
+			m.deps.Logger.Error("Exec query for monitor_item %s returned an invalid memory value.", item)
+			return "", false
+		}
 	}
 	if item == "db%" {
 		if len(rows) != 1 {
@@ -300,6 +327,8 @@ func (m *DBMonitor) phasePost(ctx context.Context, i int, item string, tmp []str
 	switch {
 	case item == "MB dyn":
 		tmp[i] = formatMB(tmp[i])
+		m.dynamic = tmp[i]
+		commit.commitDynamic = true
 	case item == "MB pcache":
 		tmp[i] = formatMB(tmp[i])
 		m.pcache = tmp[i]

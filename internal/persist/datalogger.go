@@ -12,6 +12,7 @@ import (
 	"gstop/internal/config"
 	"gstop/internal/logging"
 	"gstop/internal/model"
+	"gstop/internal/monitor"
 )
 
 // headerEvery is how many rows are written between repeated column headers.
@@ -84,15 +85,32 @@ func (d *DataLogger) run() {
 // writeRow assembles and appends one data row, emitting the header every
 // headerEvery rows. Order is OS, DB, then instance columns, matching the original.
 func (d *DataLogger) writeRow() {
-	osItems, osValues, osWidths := d.osSrc.LogFields()
-	dbItems, dbValues, dbWidths := d.dbSrc.LogFields()
-	insItems, insValues, insWidths := d.insSrc.LogFields()
+	osItems, osValues, osWidths := d.logFields(d.osSrc)
+	dbItems, dbValues, dbWidths := d.logFields(d.dbSrc)
+	insItems, insValues, insWidths := d.logFields(d.insSrc)
 
+	items := concat(osItems, dbItems, insItems)
 	values := concat(osValues, dbValues, insValues)
+	widths := concatInts(osWidths, dbWidths, insWidths)
+	if d.cfg.GetBool("main.daemon", false) {
+		// Compact the copied columns together so headers, values, and widths
+		// retain the same order in daemon logs.
+		kept := 0
+		for i, item := range items {
+			switch strings.TrimSpace(item) {
+			case "r/s", "w/s", "r_asize", "w_asize", "PRI", "dyn", "pcache", "MBPS", "CONN":
+				continue
+			}
+			items[kept] = item
+			values[kept] = values[i]
+			widths[kept] = widths[i]
+			kept++
+		}
+		items, values, widths = items[:kept], values[:kept], widths[:kept]
+	}
 	if d.title == nil {
-		d.title = concat(osItems, dbItems, insItems)
-		d.widths = concatInts(osWidths, dbWidths, insWidths)
-		d.title = padAll(d.title, d.widths)
+		d.widths = widths
+		d.title = padAll(items, d.widths)
 	}
 
 	if d.counter%headerEvery == 0 {
@@ -103,9 +121,40 @@ func (d *DataLogger) writeRow() {
 	d.counter++
 }
 
+// logFields preserves cadence without presenting a failed or stalled panel's
+// cached values as a new measurement. A recent successful sample remains usable
+// while its next scheduled collection is in progress.
+func (d *DataLogger) logFields(src LogSource) (items, values []string, widths []int) {
+	items, rawValues, rawWidths := src.LogFields()
+	values = make([]string, len(items))
+	widths = make([]int, len(items))
+	copy(values, rawValues)
+	copy(widths, rawWidths)
+	stateful, ok := src.(interface{ RefreshState() monitor.RefreshState })
+	if !ok {
+		return items, values, widths
+	}
+	state := stateful.RefreshState()
+	interval := d.cfg.GetInt("main.interval", 3)
+	if interval <= 0 {
+		interval = 3
+	}
+	valid := state.Usable(2 * time.Duration(interval) * time.Second)
+	if !valid {
+		for i := range values {
+			values[i] = "--"
+		}
+	}
+	return items, values, widths
+}
+
 // writeLine prepends the timestamp and writes one record.
 func (d *DataLogger) writeLine(body string) {
-	line := time.Now().Format("2006-01-02 15:04:05") + " - " + body
+	layout := "2006-01-02 15:04:05"
+	if d.cfg.GetBool("main.daemon", false) {
+		layout = "15:04:05"
+	}
+	line := time.Now().Format(layout) + " - " + body
 	d.writer.write(line)
 }
 

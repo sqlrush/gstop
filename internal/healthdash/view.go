@@ -21,6 +21,8 @@ type Selection struct {
 	Section                  string
 	RepresentativePID        int64
 	RepresentativeSessionID  string
+	RepresentativeDatabase   string
+	RepresentativeUser       string
 	RepresentativeElapsedUS  float64
 	RepresentativeQueryStart time.Time
 	CapturedAt               time.Time
@@ -94,6 +96,10 @@ func (v *View) RenderDetail(detail Detail) {
 	v.add(fmt.Sprintf("SQL_ID: %d | DATABASE: %s | SCHEMA: %s | USER: %s",
 		detail.SQLID, joinedIdentity(detail.Databases), joinedIdentity(detail.Schemas),
 		joinedIdentity(detail.Users)), model.Normal)
+	if detail.Target.RepresentativeDatabase != "" {
+		v.add(fmt.Sprintf("DIAGNOSTIC DATABASE: %s | SESSION USER: %s",
+			detail.Target.RepresentativeDatabase, displayOrDash(detail.Target.RepresentativeUser)), model.Normal)
+	}
 	if detail.Loading {
 		v.add("正在加载执行计划、运行证据和目录信息；按 Esc 可取消并返回……",
 			model.Style{Pair: model.PairConfirmYellow, Bold: true})
@@ -581,6 +587,8 @@ func (v *View) sqlLine(section string, metric SQLMetric, text string) {
 		Users:                    append([]string(nil), metric.Users...),
 		RepresentativePID:        metric.RepresentativePID,
 		RepresentativeSessionID:  metric.RepresentativeSessionID,
+		RepresentativeDatabase:   metric.RepresentativeDatabase,
+		RepresentativeUser:       metric.RepresentativeUser,
 		RepresentativeElapsedUS:  metric.RepresentativeElapsedUS,
 		RepresentativeQueryStart: metric.RepresentativeQueryStart,
 		CapturedAt:               metric.CapturedAt,

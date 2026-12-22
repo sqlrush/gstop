@@ -38,6 +38,13 @@ type SessionMonitor struct {
 
 	values          []model.SessionRow
 	currSessResult  []dbconn.Row
+	lastMemResult   []dbconn.Row
+	displayedRows   []model.SessionRow
+	displayedRaw    []dbconn.Row
+	hasDisplayed    bool
+	selecting       bool
+	selectionRows   []model.SessionRow
+	selectionRaw    []dbconn.Row
 	currPrintLoc    int
 	currPadLength   int
 	currOrderByCol  int // -1 == unsorted; else column index
@@ -103,7 +110,11 @@ func (m *SessionMonitor) SetEmergencyPIDs(pids []int64) {
 }
 
 // SetCursor records the app's current selection row so Draw can highlight it.
-func (m *SessionMonitor) SetCursor(y int) { m.cursorY = y }
+func (m *SessionMonitor) SetCursor(y int) {
+	m.mu.Lock()
+	m.cursorY = y
+	m.mu.Unlock()
+}
 
 // Refresh runs the memory, soft-parse, and session queries and rebuilds the rows.
 func (m *SessionMonitor) Refresh() {
@@ -116,7 +127,9 @@ func (m *SessionMonitor) RefreshContext(ctx context.Context) {
 
 func (m *SessionMonitor) RefreshWithContext(ctx context.Context) error {
 	var memResult []dbconn.Row
-	if m.deps.Cfg.GetBool("main.dynamic_mem_enable", false) {
+	memoryEnabled := m.deps.Cfg.GetBool("main.dynamic_mem_enable", false) && !m.deps.Cfg.GetBool("main.daemon", false)
+	collectMemory := memoryEnabled && m.deps.Health.CanRefreshMemory("session_pga")
+	if collectMemory {
 		memResult = m.query(ctx, sessionMemQuery)
 		if memResult == nil {
 			m.deps.Logger.Error("Exec session memory query failed.")
@@ -125,6 +138,15 @@ func (m *SessionMonitor) RefreshWithContext(ctx context.Context) error {
 		if !rowsHaveWidth(memResult, 2) {
 			return fmt.Errorf("session memory query returned invalid result shape")
 		}
+		for _, row := range memResult {
+			if row.IsNull(0) || row.Str(0) == "" || !validMemoryValue(row.Col(1)) {
+				return fmt.Errorf("session memory query returned invalid memory value")
+			}
+		}
+	} else if memoryEnabled {
+		m.mu.Lock()
+		memResult = m.lastMemResult
+		m.mu.Unlock()
 	}
 
 	statementResult := m.query(ctx, sessionStatementQuery)
@@ -146,6 +168,12 @@ func (m *SessionMonitor) RefreshWithContext(ctx context.Context) error {
 	}
 
 	m.handleSQLResult(memResult, statementResult, sessResult)
+	if collectMemory {
+		m.mu.Lock()
+		m.lastMemResult = memResult
+		m.mu.Unlock()
+		m.deps.Health.CommitMemoryRefresh("session_pga")
+	}
 	return nil
 }
 
@@ -287,6 +315,11 @@ func (m *SessionMonitor) Draw(screen tcell.Screen) {
 		return
 	}
 	m.pad.Clear()
+	if !m.selecting {
+		m.displayedRows = copySessionRows(m.values)
+		m.displayedRaw = copySessionRaw(m.currSessResult)
+		m.hasDisplayed = true
+	}
 	m.drawHeader()
 	m.drawRows()
 	m.drawRefreshBadgeLocked()
@@ -305,11 +338,12 @@ func (m *SessionMonitor) drawHeader() {
 func (m *SessionMonitor) drawRows() {
 	m.currPadLength = 0
 	y := 1
-	for i := m.currPrintLoc; i < len(m.values); i++ {
+	rows := m.viewRowsLocked()
+	for i := m.currPrintLoc; i < len(rows); i++ {
 		if y-1 == sessionHeight-1 {
 			break
 		}
-		row := m.values[i]
+		row := rows[i]
 		selected := m.cursorY >= 0 && m.beginY+y == m.cursorY
 		style := rowStyle(row, m.emergencySQLIDs, m.emergencyPIDs, selected)
 		if selected {
@@ -386,16 +420,91 @@ func (m *SessionMonitor) reorder(col int) {
 	defer m.mu.Unlock()
 	m.currOrderByCol = col
 	m.sortSession(m.values)
+	if m.selecting {
+		m.sortSession(m.selectionRows)
+	}
+}
+
+// BeginSelection freezes the identities from the last frame. A refresh already
+// in flight may publish, but cannot change the sessions the user is selecting.
+func (m *SessionMonitor) BeginSelection() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rows, raw := m.values, m.currSessResult
+	if m.hasDisplayed {
+		rows, raw = m.displayedRows, m.displayedRaw
+	}
+	m.selectionRows = copySessionRows(rows)
+	m.selectionRaw = copySessionRaw(raw)
+	m.selecting = true
+}
+
+func (m *SessionMonitor) EndSelection() {
+	m.mu.Lock()
+	m.selecting = false
+	m.selectionRows, m.selectionRaw = nil, nil
+	m.cursorY, m.currPrintLoc = -1, 0
+	m.mu.Unlock()
+}
+
+func (m *SessionMonitor) viewRowsLocked() []model.SessionRow {
+	if m.selecting {
+		return m.selectionRows
+	}
+	return m.values
+}
+
+func (m *SessionMonitor) rawSessionRowsLocked() []dbconn.Row {
+	if m.selecting {
+		return m.selectionRaw
+	}
+	return m.currSessResult
+}
+
+func copySessionRows(rows []model.SessionRow) []model.SessionRow {
+	copyRows := make([]model.SessionRow, len(rows))
+	for i, row := range rows {
+		copyRows[i] = append(model.SessionRow(nil), row...)
+		for j, cell := range row {
+			if bytes, ok := cell.([]byte); ok {
+				copyRows[i][j] = append([]byte(nil), bytes...)
+			}
+		}
+	}
+	return copyRows
+}
+
+func copySessionRaw(rows []dbconn.Row) []dbconn.Row {
+	copyRows := make([]dbconn.Row, len(rows))
+	for i, row := range rows {
+		copyRows[i] = append(dbconn.Row(nil), row...)
+		for j, cell := range row {
+			if bytes, ok := cell.([]byte); ok {
+				copyRows[i][j] = append([]byte(nil), bytes...)
+			}
+		}
+	}
+	return copyRows
 }
 
 // ResetPrintLocation returns the view to the top of the list.
-func (m *SessionMonitor) ResetPrintLocation() { m.currPrintLoc = 0 }
+func (m *SessionMonitor) ResetPrintLocation() {
+	m.mu.Lock()
+	m.currPrintLoc = 0
+	m.mu.Unlock()
+}
 
 // PadLength reports how many rows the last Draw actually rendered.
-func (m *SessionMonitor) PadLength() int { return m.currPadLength }
+func (m *SessionMonitor) PadLength() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.currPadLength
+}
 
 // SelectedIndex maps the app cursor row to an index into values, or -1.
 func (m *SessionMonitor) SelectedIndex(cursorY int) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return cursorY - m.beginY - 1 + m.currPrintLoc
 }
 
@@ -406,10 +515,14 @@ func (m *SessionMonitor) selectedSessionRow(cursorY int) (model.SessionRow, bool
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	idx := cursorY - m.beginY - 1 + m.currPrintLoc
-	if idx < 0 || idx >= len(m.values) {
+	rows := m.viewRowsLocked()
+	if !m.selecting && m.hasDisplayed {
+		rows = m.displayedRows
+	}
+	if idx < 0 || idx >= len(rows) {
 		return nil, false
 	}
-	return append(model.SessionRow(nil), m.values[idx]...), true
+	return copySessionRows(rows[idx : idx+1])[0], true
 }
 
 // CheckHighlightLocation scrolls the view by step rows in the given direction,
@@ -419,7 +532,7 @@ func (m *SessionMonitor) CheckHighlightLocation(direction, step int) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	target := m.currPrintLoc + direction*step
-	if (direction == -1 && m.currPrintLoc == 0) || target >= len(m.values) {
+	if (direction == -1 && m.currPrintLoc == 0) || target >= len(m.viewRowsLocked()) {
 		return false
 	}
 	if target < 0 {

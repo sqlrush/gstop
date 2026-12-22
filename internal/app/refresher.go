@@ -6,6 +6,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,6 +41,8 @@ type Refresher struct {
 	workWG  sync.WaitGroup
 
 	afterRefresh  func()
+	beforeRefresh func()
+	nextAnalysis  time.Time
 	emergencyBusy atomic.Bool
 	afterWG       sync.WaitGroup
 }
@@ -61,17 +64,24 @@ func NewRefresher(monitors []monitor.Monitor, h *health.Health, cfg *config.Conf
 	return r
 }
 
-// SetAfterRefresh registers an asynchronously invoked refresh-success callback.
+// SetAfterRefresh registers the independent, single-flight analysis task.
 func (r *Refresher) SetAfterRefresh(fn func()) { r.afterRefresh = fn }
+
+// SetBeforeRefresh registers a bounded, nonblocking per-cycle preparation step.
+func (r *Refresher) SetBeforeRefresh(fn func()) { r.beforeRefresh = fn }
+
+func (r *Refresher) interval() time.Duration {
+	seconds := r.cfg.GetInt("main.interval", 3)
+	if seconds <= 0 {
+		seconds = 3
+	}
+	return time.Duration(seconds) * time.Second
+}
 
 // Run triggers available monitor slots on a fixed cadence until stopped.
 func (r *Refresher) Run() {
 	r.triggerIdle()
-	interval := time.Duration(r.cfg.GetInt("main.interval", 3)) * time.Second
-	if interval <= 0 {
-		interval = 3 * time.Second
-	}
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(r.interval())
 	defer ticker.Stop()
 	for {
 		select {
@@ -90,9 +100,22 @@ func (r *Refresher) Run() {
 // while an accepted trigger is still registering its work.
 func (r *Refresher) triggerIdle() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.stopped || r.paused {
+		r.mu.Unlock()
 		return
+	}
+	now := time.Now()
+	analyze := r.nextAnalysis.IsZero() || !now.Before(r.nextAnalysis)
+	if analyze {
+		interval := r.interval()
+		if r.nextAnalysis.IsZero() {
+			r.nextAnalysis = now.Add(interval)
+		} else {
+			r.nextAnalysis = r.nextAnalysis.Add((now.Sub(r.nextAnalysis)/interval + 1) * interval)
+		}
+		if r.beforeRefresh != nil {
+			r.beforeRefresh()
+		}
 	}
 	for _, slot := range r.slots {
 		if !slot.busy.CompareAndSwap(false, true) {
@@ -100,6 +123,10 @@ func (r *Refresher) triggerIdle() {
 		}
 		r.workWG.Add(1)
 		go r.refreshSlot(slot)
+	}
+	r.mu.Unlock()
+	if analyze {
+		r.runAfterRefreshAsync()
 	}
 }
 
@@ -130,6 +157,12 @@ func (r *Refresher) refreshSlot(slot *refreshSlot) {
 		slot.monitor.Name(),
 		time.Duration(r.cfg.GetFloat("main.refresh_analyze_time_thresh", 3)*float64(time.Second)),
 		func() {
+			defer func() {
+				if value := recover(); value != nil {
+					err = fmt.Errorf("monitor %s panicked: %v", slot.monitor.Name(), value)
+					panic(value) // Preserve the existing traceback logger.
+				}
+			}()
 			if resultMonitor, ok := slot.monitor.(monitor.ResultContextMonitor); ok {
 				err = resultMonitor.RefreshWithContext(ctx)
 				return
@@ -164,18 +197,17 @@ func (r *Refresher) refreshSlot(slot *refreshSlot) {
 		if r.health != nil {
 			r.health.UpdateRefreshTime()
 		}
-		r.runAfterRefreshAsync()
 	}
 }
 
-// runAfterRefreshAsync runs the emergency-analysis hook separately from monitor
-// collection. At most one hook is active; further completions skip it.
+// runAfterRefreshAsync runs analysis independently of module completion order.
+// It is scheduled once per cadence; a slow previous run is never queued.
 func (r *Refresher) runAfterRefreshAsync() {
 	if r.afterRefresh == nil {
 		return
 	}
 	r.mu.Lock()
-	if r.stopped || !r.emergencyBusy.CompareAndSwap(false, true) {
+	if r.stopped || r.paused || !r.emergencyBusy.CompareAndSwap(false, true) {
 		r.mu.Unlock()
 		return
 	}
@@ -195,6 +227,9 @@ func (r *Refresher) RefreshOnce() { r.triggerIdle() }
 func (r *Refresher) Pause() {
 	r.mu.Lock()
 	r.paused = true
+	if r.health != nil {
+		r.health.SetRefreshPaused(true)
+	}
 	r.mu.Unlock()
 }
 
@@ -206,6 +241,9 @@ func (r *Refresher) Resume() {
 		return
 	}
 	r.paused = false
+	if r.health != nil {
+		r.health.SetRefreshPaused(false)
+	}
 	select {
 	case r.wake <- struct{}{}:
 	default:

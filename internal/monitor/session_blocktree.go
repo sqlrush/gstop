@@ -154,16 +154,22 @@ func (m *SessionMonitor) printHeldWaiters(w *lineWriter, records []lockRecord, s
 
 // terminateBlockerSession terminates the lock holder blocking session_pid. Port
 // of terminate_blocker_session.
-func (m *SessionMonitor) terminateBlockerSession(sessionPID any, lockHolder string) bool {
-	m.deps.Logger.Warning("start terminate lock holder: session_pid=%v lock_holder=%s.", model.DisplayValue(sessionPID), lockHolder)
-	if model.DisplayValue(sessionPID) == lockHolder {
-		return m.deps.DB.NoReturn(fmt.Sprintf("select pg_terminate_backend(%s);", lockHolder))
-	}
-	blocker := m.blockerByPID(sessionPID)
-	if blocker == "" || blocker != lockHolder {
+func (m *SessionMonitor) terminateBlockerSession(selected, blocker model.SessionRow) bool {
+	if !m.terminationEnabled() {
 		return false
 	}
-	return m.deps.DB.NoReturn(fmt.Sprintf("select pg_terminate_backend(%s);", blocker))
+	selectedPredicate, selectedOK := sessionIdentityPredicate(selected)
+	blockerPredicate, blockerOK := sessionIdentityPredicate(blocker)
+	if !selectedOK || !blockerOK {
+		return false
+	}
+	if samePID(selected.Get(model.SIdxPID), blocker.Get(model.SIdxPID)) {
+		return m.terminateSessionRows([]model.SessionRow{blocker}, 0)
+	}
+	query := "SELECT pg_terminate_session(pid, sessionid) FROM pg_stat_activity WHERE (" + blockerPredicate + ")" +
+		" AND sessionid IN (SELECT block_sessionid FROM pg_thread_wait_status WHERE (tid, sessionid) IN" +
+		" (SELECT pid, sessionid FROM pg_stat_activity WHERE " + selectedPredicate + "));"
+	return m.executeGuardedTermination(query)
 }
 
 // --- query helpers ---

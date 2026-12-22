@@ -204,6 +204,11 @@ func applyRepresentative(metric *SQLMetric, running activeAggregate, capturedAt 
 	}
 	metric.RepresentativePID = running.representative.PID
 	metric.RepresentativeSessionID = running.representative.SessionID
+	metric.RepresentativeDatabase = running.representative.Database
+	metric.RepresentativeUser = running.representative.User
+	if running.representative.Query != "" {
+		metric.Query = running.representative.Query
+	}
 	metric.RepresentativeElapsedUS = running.representative.ElapsedUS
 	metric.RepresentativeQueryStart = running.representative.QueryStart
 	metric.CapturedAt = capturedAt
@@ -300,6 +305,12 @@ func BuildMemoryMetrics(active []ActiveSQL, capturedAt time.Time) []SQLMetric {
 		}) {
 			metric.RepresentativePID = row.PID
 			metric.RepresentativeSessionID = row.SessionID
+			metric.RepresentativeDatabase = row.Database
+			metric.RepresentativeUser = row.User
+			if row.Query != "" {
+				metric.Query = row.Query
+			}
+			metric.RepresentativeQueryStart = row.QueryStart
 			metric.RepresentativeElapsedUS = row.ElapsedUS
 			metric.CapturedAt = capturedAt
 		}

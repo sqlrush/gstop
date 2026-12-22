@@ -12,20 +12,24 @@ import (
 )
 
 type planCandidate struct {
-	stage    DetailStage
-	state    StageState
-	message  string
-	quality  PlanQuality
-	identity string
-	source   string
-	lines    []string
-	notices  []DiagnosticNotice
-	sqlText  string
-	pid      int64
-	session  string
+	stage          DetailStage
+	state          StageState
+	message        string
+	quality        PlanQuality
+	identity       string
+	source         string
+	lines          []string
+	notices        []DiagnosticNotice
+	sqlText        string
+	pid            int64
+	session        string
+	catalogUnbound bool
 }
 
 func catalogPlanRank(candidate planCandidate) int {
+	if candidate.catalogUnbound {
+		return 0
+	}
 	switch {
 	case candidate.source == PlanSourceCapturedRuntime:
 		return 5
@@ -126,7 +130,9 @@ func sqlIdentifierMatchesPlan(identifier sqlshape.Identifier, planName string) b
 	if identifier.Quoted {
 		return identifier.Value == planName
 	}
-	return strings.EqualFold(identifier.Value, planName)
+	// SQL's unquoted name has already been folded by the parser. A mixed-case
+	// quoted plan name is a different relation and must not be borrowed.
+	return identifier.Value == planName
 }
 
 type planIdentifierPart struct {
@@ -301,22 +307,6 @@ func (l *DetailLoader) stageOutcome(ctx context.Context, emptyMessage string) (S
 	}
 }
 
-func (l *DetailLoader) explainPlanResult(
-	ctx context.Context,
-	statement string,
-) ([]string, bool) {
-	rows := l.query(ctx, "EXPLAIN (VERBOSE) "+statement)
-	lines := planLines(rows)
-	if len(lines) > 0 {
-		return lines, false
-	}
-	if ctx.Err() != nil {
-		return nil, rows == nil
-	}
-	rows = l.query(ctx, "EXPLAIN "+statement)
-	return planLines(rows), rows == nil
-}
-
 func emitPatch(ctx context.Context, emit DetailEmitter, patch DetailPatch) bool {
 	if ctx == nil || ctx.Err() != nil {
 		return false
@@ -386,6 +376,8 @@ func (l *DetailLoader) LoadStream(ctx context.Context, target DetailTarget, emit
 		}
 	}
 
+	runCtx = context.WithValue(runCtx, detailScopeKey{}, selectedDetailScope(target, captured, capturedOK))
+
 	events := make(chan detailPipelineEvent, 32)
 	var sourceWG sync.WaitGroup
 	var catalogWG sync.WaitGroup
@@ -414,11 +406,18 @@ func (l *DetailLoader) LoadStream(ctx context.Context, target DetailTarget, emit
 	var catalogSerial uint64
 	latestCatalogDone := true
 	fallbackSQL := strings.TrimSpace(target.SQLText)
-	if fallbackSQL == "" && capturedOK {
+	if capturedOK && strings.TrimSpace(captured.Query) != "" {
 		fallbackSQL = strings.TrimSpace(captured.Query)
 	}
+	estimateSQL := fallbackSQL
 
 	launchCatalog := func() bool {
+		if message := l.catalogContextMessage(runCtx); message != "" {
+			latestCatalogDone = true
+			return emitPatch(runCtx, emit, DetailPatch{RequestID: target.RequestID,
+				Stage: StageCatalog, State: StageDone, Message: message,
+				Notices: []DiagnosticNotice{{Area: "catalog", Message: message}}})
+		}
 		if len(catalogPlan.Nodes) == 0 {
 			latestCatalogDone = true
 			return true
@@ -477,6 +476,9 @@ func (l *DetailLoader) LoadStream(ctx context.Context, target DetailTarget, emit
 
 	acceptCandidate := func(candidate planCandidate) bool {
 		sequence++
+		if estimateSQL == "" && strings.TrimSpace(candidate.sqlText) != "" {
+			estimateSQL = strings.TrimSpace(candidate.sqlText)
+		}
 		if len(candidate.lines) == 0 {
 			return emitPatch(runCtx, emit, DetailPatch{
 				RequestID:        target.RequestID,
@@ -598,11 +600,17 @@ func (l *DetailLoader) LoadStream(ctx context.Context, target DetailTarget, emit
 			quality:  PlanQualityHistory,
 			identity: "history/" + strconv.FormatInt(target.SQLID, 10),
 			source:   PlanSourceHistory, lines: result.Lines, notices: result.Notices,
-			sqlText: fallbackSQL,
+			sqlText: fallbackSQL, catalogUnbound: !result.ScopeKnown,
 		}}
 	})
 
 	startSource(func(stageCtx context.Context) detailPipelineEvent {
+		if capturedOK {
+			return detailPipelineEvent{candidate: &planCandidate{stage: StageRelocate, state: StageDone, message: "已校验采集会话，无需重复定位或规划"}}
+		}
+		if detailScopeFrom(stageCtx).database == "" {
+			return detailPipelineEvent{candidate: &planCandidate{stage: StageRelocate, state: StageDone, message: "缺少代表会话数据库身份，未跨库猜测活动会话"}}
+		}
 		result := l.relocateSessionResult(stageCtx, target.SQLID)
 		session, ok := result.Session, result.Found
 		state, message := l.stageOutcome(stageCtx, "未找到仍在执行的代表性会话")
@@ -626,19 +634,8 @@ func (l *DetailLoader) LoadStream(ctx context.Context, target DetailTarget, emit
 				candidate.state, candidate.message = StageError, "实时计划查询失败或无权限"
 			}
 		} else {
-			statement, err := safeExplainStatement(session.Query)
-			if err != nil {
-				candidate.notices = []DiagnosticNotice{{Area: "plan", Message: err.Error()}}
-			} else {
-				var failed bool
-				candidate.lines, failed = l.explainPlanResult(stageCtx, statement)
-				candidate.quality = PlanQualityExplain
-				candidate.identity = "explain/" + statement
-				candidate.source = PlanSourceExplain
-				if failed && stageCtx.Err() == nil {
-					candidate.state, candidate.message = StageError, "执行计划查询失败或无权限"
-				}
-			}
+			candidate.state, candidate.message = StageDone, "当前数据库不支持捕获运行计划；未重新规划 SQL"
+			return detailPipelineEvent{candidate: candidate}
 		}
 		state, message = l.stageOutcome(stageCtx, "执行计划查询失败或无权限")
 		if candidate.state == StageError {
@@ -652,6 +649,9 @@ func (l *DetailLoader) LoadStream(ctx context.Context, target DetailTarget, emit
 	})
 
 	startSource(func(stageCtx context.Context) detailPipelineEvent {
+		if message := l.catalogContextMessage(stageCtx); message != "" {
+			return detailPipelineEvent{candidate: &planCandidate{stage: StagePreflight, state: StageDone, message: message}}
+		}
 		result := l.loadCachedWorkloadPlanResult(stageCtx, fallbackSQL)
 		state, message := l.stageOutcome(stageCtx, "未匹配到 gsbench 场景预检计划")
 		if result.Failed {
@@ -670,47 +670,6 @@ func (l *DetailLoader) LoadStream(ctx context.Context, target DetailTarget, emit
 			lines:    result.Lines,
 			sqlText:  fallbackSQL,
 		}}
-	})
-
-	startSource(func(stageCtx context.Context) detailPipelineEvent {
-		sqlText := fallbackSQL
-		if sqlText == "" {
-			textSQL := "SELECT query FROM dbe_perf.statement WHERE unique_sql_id = " +
-				strconv.FormatInt(target.SQLID, 10) +
-				" AND query IS NOT NULL AND BTRIM(query) <> '' LIMIT 1;"
-			rows := l.query(stageCtx, textSQL)
-			if rows == nil && stageCtx.Err() == nil {
-				return detailPipelineEvent{candidate: &planCandidate{
-					stage: StageEstimate, state: StageError,
-					message: "SQL 文本查询失败或无权限",
-				}}
-			}
-			if len(rows) > 0 {
-				sqlText = strings.TrimSpace(rows[0].Str(0))
-			}
-		}
-		candidate := &planCandidate{
-			stage: StageEstimate, quality: PlanQualityExplain,
-			identity: "explain/" + sqlText, source: PlanSourceExplain,
-			sqlText: sqlText,
-		}
-		statement, err := safeExplainStatement(sqlText)
-		if err != nil {
-			candidate.notices = []DiagnosticNotice{{Area: "plan", Message: err.Error()}}
-			candidate.state, candidate.message = l.stageOutcome(stageCtx, err.Error())
-			return detailPipelineEvent{candidate: candidate}
-		}
-		candidate.identity = "explain/" + statement
-		var failed bool
-		candidate.lines, failed = l.explainPlanResult(stageCtx, statement)
-		candidate.state, candidate.message = l.stageOutcome(stageCtx, "执行计划查询失败或无权限")
-		if failed && stageCtx.Err() == nil {
-			candidate.state, candidate.message = StageError, "执行计划查询失败或无权限"
-		}
-		if len(candidate.lines) > 0 && stageCtx.Err() == nil {
-			candidate.state, candidate.message = StageReady, ""
-		}
-		return detailPipelineEvent{candidate: candidate}
 	})
 
 	startSource(func(stageCtx context.Context) detailPipelineEvent {
@@ -743,8 +702,18 @@ func (l *DetailLoader) LoadStream(ctx context.Context, target DetailTarget, emit
 		}}
 	})
 
-	remainingSources := 6
-	for remainingSources > 0 || !latestCatalogDone {
+	remainingSources := 5
+	estimateDone := false
+	for remainingSources > 0 || !latestCatalogDone || !estimateDone {
+		if remainingSources == 0 && !estimateDone {
+			estimateDone = true
+			if !acceptCandidate(l.estimateCandidate(runCtx, estimateSQL, acceptedQuality > PlanQualityNone)) {
+				return
+			}
+			if latestCatalogDone {
+				continue
+			}
+		}
 		select {
 		case <-runCtx.Done():
 			return
@@ -814,7 +783,7 @@ func (l *DetailLoader) LoadStream(ctx context.Context, target DetailTarget, emit
 	if catalogSerial == 0 {
 		if !emitPatch(runCtx, emit, DetailPatch{
 			RequestID: target.RequestID,
-			Stage:     StageCatalog, State: StageDone, Message: "没有可诊断的执行计划",
+			Stage:     StageCatalog, State: StageDone, Message: "没有数据库身份明确、可用于目录诊断的执行计划",
 		}) {
 			return
 		}

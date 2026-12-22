@@ -53,6 +53,7 @@ type Collector struct {
 
 	statementBaseline    []StatementSample
 	statementBaselineSet bool
+	statementStartupIDs  map[int64]bool
 	lastStatements       map[int64]StatementSample
 	waitBaseline         []WaitSample
 	waitBaselineCPU      int64
@@ -152,17 +153,38 @@ func (c *Collector) RefreshFast() {
 	}
 	if statementOK {
 		if !c.statementBaselineSet {
-			c.statementBaseline = append([]StatementSample(nil), statements...)
+			c.statementStartupIDs = make(map[int64]bool, len(statements))
+			c.statementBaseline = make([]StatementSample, 0, len(statements))
+			for _, statement := range statements {
+				c.statementStartupIDs[statement.SQLID] = true
+				c.statementBaseline = append(c.statementBaseline, statementCounters(statement))
+			}
 			c.statementBaselineSet = true
 		} else {
 			c.statementBaseline = rebaseStatements(c.statementBaseline, statements, c.lastStatements)
 		}
-		if c.lastStatements == nil {
-			c.lastStatements = make(map[int64]StatementSample, len(statements))
+		// Keep startup counters for cumulative/reset semantics, plus the current
+		// server sample. Evicted post-start SQLs do not retain text or reset
+		// baselines forever. Both maps are bounded by startup + current SQL IDs.
+		currentIDs := make(map[int64]bool, len(statements))
+		previous := make(map[int64]StatementSample, len(statements)+len(c.statementStartupIDs))
+		for id, sample := range c.lastStatements {
+			if c.statementStartupIDs[id] {
+				previous[id] = statementCounters(sample)
+			}
 		}
 		for _, statement := range statements {
-			c.lastStatements[statement.SQLID] = statement
+			currentIDs[statement.SQLID] = true
+			previous[statement.SQLID] = statementCounters(statement)
 		}
+		c.lastStatements = previous
+		baseline := make([]StatementSample, 0, len(c.statementBaseline))
+		for _, sample := range c.statementBaseline {
+			if c.statementStartupIDs[sample.SQLID] || currentIDs[sample.SQLID] {
+				baseline = append(baseline, statementCounters(sample))
+			}
+		}
+		c.statementBaseline = baseline
 		c.snapshot.AverageSQL, c.snapshot.ExecutionSQL = BuildSQLMetrics(statements, c.statementBaseline, active, refreshedAt)
 	} else {
 		c.snapshot.AverageSQL = nil
@@ -461,6 +483,10 @@ func parseCPU(rows []dbconn.Row) (int64, bool) {
 	return cpu, ok
 }
 
+func statementCounters(sample StatementSample) StatementSample {
+	return StatementSample{SQLID: sample.SQLID, Calls: sample.Calls, DBTimeUS: sample.DBTimeUS}
+}
+
 func rebaseStatements(baseline, current []StatementSample, previous map[int64]StatementSample) []StatementSample {
 	out := append([]StatementSample(nil), baseline...)
 	positions := make(map[int64]int, len(out))
@@ -477,7 +503,7 @@ func rebaseStatements(baseline, current []StatementSample, previous map[int64]St
 			out[index].DBTimeUS = row.DBTimeUS
 		} else {
 			positions[row.SQLID] = len(out)
-			out = append(out, row)
+			out = append(out, statementCounters(row))
 		}
 	}
 	return out

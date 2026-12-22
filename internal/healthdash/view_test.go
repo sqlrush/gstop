@@ -239,7 +239,7 @@ func TestViewDetailRendersPlanAccessStatisticsAndRuntimeEvidence(t *testing.T) {
 
 	for _, want := range []string{
 		"PLAN HOTSPOT", "→ HOT", "self cost=100.00", "cost share=100.00%",
-		"ACCESS & STATISTICS", "诊断依据: EXPLAIN估算计划 + 当前索引目录",
+		"ACCESS & STATISTICS", "诊断依据: EXPLAIN估算计划（监控连接环境） + 当前索引目录",
 		"索引策略: 不合理", "orders_old_idx",
 		`CREATE INDEX "gstop_orders_customer_id"`, "统计信息: 疑似过期",
 		"2026-07-14 10:30:00", "due=75.00%",

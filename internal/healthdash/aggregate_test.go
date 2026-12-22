@@ -30,6 +30,25 @@ func TestBuildSQLMetricsIncludesRunningExecutionsInAverage(t *testing.T) {
 	}
 }
 
+func TestSQLRankingsKeepRepresentativeDatabaseUserAndSQLTogether(t *testing.T) {
+	active := []ActiveSQL{
+		{SQLID: 7, PID: 70, SessionID: "short", Database: "postgres", User: "admin", Query: "select * from public.wrong", ElapsedUS: 1, MemoryMB: 1},
+		{SQLID: 7, PID: 71, SessionID: "long", Database: "sales", User: "alice", Query: "select * from business.orders", ElapsedUS: 10, MemoryMB: 2},
+	}
+	average, executions := BuildSQLMetrics([]StatementSample{{SQLID: 7, Calls: 1, Query: "select * from public.wrong"}}, nil, active, time.Now())
+	for _, metrics := range [][]SQLMetric{average, executions, BuildActiveElapsedMetrics(active, time.Now()), BuildMemoryMetrics(active, time.Now())} {
+		if len(metrics) != 1 || metrics[0].RepresentativeDatabase != "sales" || metrics[0].RepresentativeUser != "alice" || metrics[0].Query != "select * from business.orders" {
+			t.Fatalf("representative identity/text were split: %+v", metrics)
+		}
+		view := NewView(160)
+		view.Render(Snapshot{AverageSQL: metrics}, 0, false)
+		selection := view.SelectableSQL()[0]
+		if selection.RepresentativeDatabase != "sales" || selection.RepresentativeUser != "alice" || selection.Query != metrics[0].Query {
+			t.Fatalf("selection lost representative: %+v", selection)
+		}
+	}
+}
+
 func TestBuildActiveElapsedMetricsGroupsBySQLIDAndUsesLongestSession(t *testing.T) {
 	capturedAt := time.Unix(100, 0)
 	queryStart := capturedAt.Add(-9 * time.Second)

@@ -3,6 +3,7 @@ package dbconn
 import (
 	"strconv"
 	"strings"
+	"time"
 
 	"gstop/internal/config"
 )
@@ -22,6 +23,8 @@ func buildDSN(cfg *config.Config, database string) string {
 		kv("user", cfg.GetString("main.user", "rdsAdmin")),
 		kv("sslmode", cfg.GetString("main.sslmode", "disable")),
 		kv("connect_timeout", strconv.Itoa(cfg.GetInt("main.connect_timeout", 5))),
+		kv("application_name", "gstop"),
+		kv("statement_timeout", statementTimeout(config.CollectTimeout(cfg))),
 	}
 
 	if host := cfg.GetString("main.host", ""); host != "" {
@@ -31,6 +34,23 @@ func buildDSN(cfg *config.Config, database string) string {
 		parts = append(parts, kv("password", cfg.GetString("main.db_password", "")))
 	}
 	return strings.Join(parts, " ")
+}
+
+func statementTimeout(timeout time.Duration) string {
+	// Startup parameters apply to this session only, including every reconnect
+	// and short-lived cross-database connection. Round up sub-millisecond values
+	// because zero disables the server guard.
+	timeoutMS := timeout.Milliseconds()
+	if timeout%time.Millisecond != 0 {
+		timeoutMS++
+	}
+	if timeoutMS < 1 {
+		timeoutMS = 1
+	}
+	if timeoutMS > 1<<31-1 {
+		timeoutMS = 1<<31 - 1
+	}
+	return strconv.FormatInt(timeoutMS, 10)
 }
 
 // kv renders a single lib/pq keyword=value pair with the value single-quoted and

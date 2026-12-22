@@ -20,7 +20,7 @@ func TestBuildScriptUsesRunnablePackageLayout(t *testing.T) {
 	}
 	script := string(data)
 	for _, required := range []string{
-		`VERSION="${1:-v1.6.4}"`,
+		`VERSION="${1:-v1.6.6}"`,
 		`"$out/bin"`,
 		`"$out/scripts"`,
 		`-o "$out/bin/gstop"`,

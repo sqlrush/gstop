@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"gstop/internal/config"
@@ -60,7 +61,7 @@ const (
 	PlanSourceHistory          = "历史真实计划"
 	PlanSourceRelocatedRuntime = "重新定位会话实时计划"
 	PlanSourcePreflight        = "gsbench 预检缓存计划"
-	PlanSourceExplain          = "EXPLAIN估算计划"
+	PlanSourceExplain          = "EXPLAIN估算计划（监控连接环境）"
 	PlanSourceRuntime          = PlanSourceCapturedRuntime
 )
 
@@ -72,6 +73,8 @@ type DetailTarget struct {
 	Users                    []string
 	RepresentativePID        int64
 	RepresentativeSessionID  string
+	RepresentativeDatabase   string
+	RepresentativeUser       string
 	RepresentativeElapsedUS  float64
 	RepresentativeQueryStart time.Time
 	CapturedAt               time.Time
@@ -154,14 +157,19 @@ type catalogDiagnosisResult struct {
 	Message string
 }
 
-// DetailLoader resolves SQL text and the best available plan without executing
-// the statement itself.
+// DetailLoader uses captured evidence by default. Explicitly enabled replanning
+// can evaluate expressions during optimization and uses the monitoring identity.
 type DetailLoader struct {
 	db              DetailQueryer
 	now             func() time.Time
 	stageTimeout    time.Duration
 	catalogDiagnose catalogDiagnoseFunc
+	allowSQLReplan  atomic.Bool
 }
+
+// SetSQLReplanEnabled opts into one independently budgeted estimate if no
+// captured plan is available and the database/user/relation context is known.
+func (l *DetailLoader) SetSQLReplanEnabled(enabled bool) { l.allowSQLReplan.Store(enabled) }
 
 func NewDetailLoader(db DetailQueryer, timeout ...time.Duration) *DetailLoader {
 	stageTimeout := config.DefaultCollectTimeout
@@ -332,6 +340,11 @@ func appendNotices(existing []DiagnosticNotice, additions []DiagnosticNotice) []
 // Load is the blocking compatibility entry point used outside the TUI.
 func (l *DetailLoader) Load(ctx context.Context, sqlID int64, query string) Detail {
 	target := DetailTarget{RequestID: 1, SQLID: sqlID, SQLText: query}
+	return l.LoadTarget(ctx, target)
+}
+
+// LoadTarget is the blocking entry point with captured session/database identity.
+func (l *DetailLoader) LoadTarget(ctx context.Context, target DetailTarget) Detail {
 	detail := NewLoadingDetail(target)
 	l.LoadStream(ctx, target, func(patch DetailPatch) bool {
 		MergeDetailPatch(&detail, patch)
@@ -358,6 +371,12 @@ func (l *DetailLoader) Load(ctx context.Context, sqlID int64, query string) Deta
 
 func (l *DetailLoader) query(ctx context.Context, query string) []dbconn.Row {
 	if ctx == nil || ctx.Err() != nil || l == nil || l.db == nil {
+		return nil
+	}
+	if scope := detailScopeFrom(ctx); scope.database != "" {
+		if routed, ok := l.db.(databaseDetailQueryer); ok {
+			return routed.QueryOnDatabaseContext(ctx, scope.database, query)
+		}
 		return nil
 	}
 	return l.db.QueryContext(ctx, query)
@@ -459,48 +478,17 @@ func (l *DetailLoader) collectTableDiagnosesResult(
 			break
 		}
 		access := original
-		if access.Schema == "" {
-			resolveSQL := "SELECT n.nspname FROM pg_catalog.pg_class c " +
-				"JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace " +
-				"WHERE c.relname = " + sqlLiteral(access.Table) +
-				" AND c.relkind IN ('r','p','f','m') " +
-				"AND n.nspname NOT IN ('pg_catalog','information_schema') " +
-				"ORDER BY CASE WHEN n.nspname = current_schema THEN 0 ELSE 1 END, n.nspname LIMIT 2;"
-			rows := state.query(
-				l, ctx, resolveSQL, "表名目录解析查询失败或无权限",
-			)
-			if state.failed {
-				break
+		access = normalizePlanAccessIdentifiers(access)
+		if reason := schemaContextReason(access); reason != "" {
+			indexDiagnosis := IndexDiagnosis{Assessment: IndexVerify, Reasons: []string{reason}}
+			if maintenanceStatement {
+				indexDiagnosis.Assessment = IndexNotApplicable
+				indexDiagnosis.Reasons = append([]string{"维护语句的表扫描不适用索引优化建议"}, indexDiagnosis.Reasons...)
 			}
-			if len(rows) != 1 {
-				reason := "无法唯一解析执行计划中的表名"
-				if len(rows) == 0 {
-					reason = "无法从当前目录解析执行计划中的表名"
-				}
-				indexDiagnosis := IndexDiagnosis{
-					Assessment: IndexVerify,
-					Reasons:    []string{reason},
-				}
-				if maintenanceStatement {
-					indexDiagnosis = IndexDiagnosis{
-						Assessment: IndexNotApplicable,
-						Reasons: []string{
-							"维护语句的表扫描不适用索引优化建议",
-							reason,
-						},
-					}
-				}
-				result = append(result, TableDiagnosis{
-					Access:     access,
-					Index:      indexDiagnosis,
-					Statistics: StatisticsAssessment{State: FreshnessVerify, Reasons: []string{reason}},
-				})
-				notices = appendNotice(notices, DiagnosticNotice{
-					Area: "catalog", Message: reason + ": " + access.Table,
-				})
-				continue
-			}
-			access.Schema = rows[0].Str(0)
+			result = append(result, TableDiagnosis{Access: access, Index: indexDiagnosis,
+				Statistics: StatisticsAssessment{State: FreshnessVerify, Reasons: []string{reason}}})
+			notices = appendNotice(notices, DiagnosticNotice{Area: "catalog", Message: reason + ": " + access.Table})
+			continue
 		}
 		if statementClass == catalogStatementOrdinary && len(access.LocalPredicates) > 0 {
 			knownColumns := state.probeColumns(

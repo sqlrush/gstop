@@ -10,6 +10,8 @@ import (
 // code tracked it via the hardware cursor) and handed to the panel so it can
 // highlight the selected row and resolve terminate targets.
 func (a *App) runSessionKeys() {
+	a.session.BeginSelection()
+	defer a.session.EndSelection()
 	cursorY, cursorX := model.SessionCursorYStart, model.SessionCursorXStart
 	_, screenH := a.screen.Size()
 	screenW, _ := a.screen.Size()

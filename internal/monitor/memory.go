@@ -1,11 +1,16 @@
 package monitor
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gdamore/tcell/v2"
+
+	"gstop/internal/config"
+	"gstop/internal/dbconn"
 )
 
 const (
@@ -87,9 +92,10 @@ type MemoryMonitor struct {
 	cursorY        int
 	screen         tcell.Screen
 
-	done     chan struct{}
-	wg       sync.WaitGroup
-	stopOnce sync.Once
+	done         chan struct{}
+	wg           sync.WaitGroup
+	stopOnce     sync.Once
+	queryContext func(context.Context, string) []dbconn.Row
 }
 
 // NewMemoryMonitor builds the memory dashboard.
@@ -104,6 +110,7 @@ func NewMemoryMonitor(deps Deps) *MemoryMonitor {
 // the background refresh goroutine. Port of MemoryMonitor.init.
 func (m *MemoryMonitor) Init(beginX, beginY, width int) {
 	m.base.Init(beginX, beginY, width)
+	m.SetVisible(false)
 	if err := m.parseConfig(); err != nil {
 		m.deps.Logger.Error("parse memory.cfg failed: %v", err)
 	}
@@ -174,20 +181,77 @@ func (m *MemoryMonitor) cycle() {
 	m.renderAndShow()
 }
 
-// Refresh rebuilds all four memory panels every cycle. The memory dashboard's
-// explicit cadence is its only refresh throttle; the health dashboard keeps its
-// independent CPU and minimum-interval gate.
+// Refresh checks the lightweight summary and visible detail panels on separate
+// Health gates. The background cadence only determines when those gates are
+// checked, so hiding the dashboard never collects full session/thread contexts.
 func (m *MemoryMonitor) Refresh() {
-	p0 := m.refreshSummaryInfo()
-	p1 := m.refreshDynamicInfo()
-	p2 := m.refreshSessionInfo()
-	p3 := m.refreshThreadInfo()
+	ctx, cancel := context.WithTimeout(context.Background(), config.CollectTimeout(m.deps.Cfg))
+	defer cancel()
+	_ = m.RefreshWithContext(ctx)
+}
+
+func (m *MemoryMonitor) RefreshWithContext(ctx context.Context) (err error) {
+	const summaryKey, detailsKey = "memory_dashboard_summary", "memory_dashboard_details"
+	collectSummary := m.deps.Health.CanRefreshMemory(summaryKey)
 	m.mu.Lock()
-	m.panels[0] = p0
-	m.panels[1] = p1
-	m.panels[2] = p2
-	m.panels[3] = p3
+	visible := m.pad != nil && m.pad.Visible()
 	m.mu.Unlock()
+	collectDetails := visible && m.deps.Health.CanRefreshMemory(detailsKey)
+	if !collectSummary && !collectDetails {
+		return nil
+	}
+	state := m.RefreshState()
+	state.LastAttempt, state.Phase, state.Error = time.Now(), RefreshRefreshing, ""
+	m.SetRefreshState(state)
+	defer func() {
+		if err != nil {
+			state.Phase, state.Error = RefreshError, err.Error()
+			if errors.Is(err, context.DeadlineExceeded) {
+				state.Phase = RefreshTimeout
+			}
+		} else {
+			state.Phase, state.LastSuccess = RefreshFresh, time.Now()
+		}
+		m.SetRefreshState(state)
+	}()
+	if collectSummary {
+		var summary memPanel
+		summary, err = m.refreshSummaryInfo(ctx)
+		if err != nil {
+			return err
+		}
+		m.mu.Lock()
+		m.panels[0] = summary
+		m.mu.Unlock()
+		m.deps.Health.CommitMemoryRefresh(summaryKey)
+	}
+	if collectDetails {
+		var details [3]memPanel
+		collectors := []func(context.Context) (memPanel, error){m.refreshDynamicInfo, m.refreshSessionInfo, m.refreshThreadInfo}
+		for i, collect := range collectors {
+			// Recheck visibility before each expensive collector: leaving the view
+			// during a query stops the remaining detail work for this cycle.
+			if !m.pad.Visible() {
+				return nil
+			}
+			details[i], err = collect(ctx)
+			if err != nil {
+				return err
+			}
+		}
+		m.mu.Lock()
+		copy(m.panels[1:], details[:])
+		m.mu.Unlock()
+		m.deps.Health.CommitMemoryRefresh(detailsKey)
+	}
+	return nil
+}
+
+func (m *MemoryMonitor) query(ctx context.Context, query string) []dbconn.Row {
+	if m.queryContext != nil {
+		return m.queryContext(ctx, query)
+	}
+	return m.deps.DB.QueryContext(ctx, query)
 }
 
 // Draw attaches screen and renders once, letting the app force a frame (e.g. when
@@ -210,6 +274,13 @@ func (m *MemoryMonitor) GetPanels() [4]MemPanelData {
 		out[i] = m.panels[i].snapshot()
 	}
 	return out
+}
+
+// DetailsVisible reports whether the dashboard currently requests detail data.
+func (m *MemoryMonitor) DetailsVisible() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pad != nil && m.pad.Visible()
 }
 
 // SetMemoryFullType records the emergency highlight mode. Port of set_memory_full_type.

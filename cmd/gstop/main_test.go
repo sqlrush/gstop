@@ -31,8 +31,8 @@ func TestVersionRequested(t *testing.T) {
 	}
 }
 
-func TestVersionIsV164(t *testing.T) {
-	if version != "v1.6.4" {
+func TestVersionIsV166(t *testing.T) {
+	if version != "v1.6.6" {
 		t.Fatalf("version=%q", version)
 	}
 }

@@ -99,6 +99,14 @@ func (a *App) buildMonitors(deps monitor.Deps) {
 	sessMon := monitor.NewSessionMonitor(deps)
 
 	a.monitors = []monitor.Monitor{dbMon, osMon, insMon, evMon, sessMon}
+	if a.daemon {
+		// Event and session tables are not persisted. Emergency analysis still
+		// needs sessions; plain daemon logging needs only the three log sources.
+		a.monitors = []monitor.Monitor{dbMon, osMon, insMon}
+		if deps.Cfg.GetBool("emergency.enable", false) {
+			a.monitors = append(a.monitors, sessMon)
+		}
+	}
 	a.dbMon = dbMon
 	a.osMon = osMon
 	a.insMon = insMon
@@ -127,7 +135,7 @@ func (a *App) buildMonitors(deps monitor.Deps) {
 // starts hidden (print_to_screen = False) and overlays the resident panels when
 // the memory view is toggled on.
 func (a *App) buildMemory(deps monitor.Deps) {
-	if deps.Cfg.GetInt("main.mem_interval", 5) == 0 || !deps.Cfg.GetBool("main.dynamic_mem_enable", false) {
+	if a.daemon || deps.Cfg.GetInt("main.mem_interval", 5) == 0 || !deps.Cfg.GetBool("main.dynamic_mem_enable", false) {
 		return
 	}
 	a.memory = monitor.NewMemoryMonitor(deps)
@@ -187,12 +195,17 @@ func (a *App) Run() error {
 // RunDaemon executes the headless loop: it keeps panels refreshed and their pads
 // populated (for persistence) without drawing to a terminal.
 func (a *App) RunDaemon() error {
+	return a.RunDaemonContext(context.Background())
+}
+
+// RunDaemonContext also supports graceful supervisor termination.
+func (a *App) RunDaemonContext(ctx context.Context) error {
 	a.startRefresher()
 	defer a.stop()
 
 	interval := a.interval()
 	for {
-		if a.exitRequested.Load() {
+		if a.exitRequested.Load() || ctx.Err() != nil {
 			return nil
 		}
 		if a.checkStalled() {
@@ -202,7 +215,13 @@ func (a *App) RunDaemon() error {
 			m.Draw(nil)
 		}
 		a.renderEmergency(nil)
-		time.Sleep(interval)
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
 	}
 }
 
@@ -210,11 +229,9 @@ func (a *App) RunDaemon() error {
 // frame.
 func (a *App) startRefresher() {
 	a.refresher = NewRefresher(a.monitors, a.health, a.cfg, a.logger)
+	a.refresher.SetBeforeRefresh(a.db.BeginStatisticsCycle)
 	if a.emergency != nil || a.healthCollector != nil {
 		a.refresher.SetAfterRefresh(a.afterMonitorRefresh)
-	}
-	if a.healthCollector != nil {
-		go a.healthCollector.RefreshFast()
 	}
 	go a.startDataLoggerOnce()
 	go a.refresher.Run()
@@ -409,5 +426,9 @@ func (a *App) requestExit() {
 }
 
 func (a *App) interval() time.Duration {
-	return time.Duration(a.cfg.GetInt("main.interval", 3)) * time.Second
+	seconds := a.cfg.GetInt("main.interval", 3)
+	if seconds <= 0 {
+		seconds = 3
+	}
+	return time.Duration(seconds) * time.Second
 }

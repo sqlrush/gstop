@@ -123,7 +123,9 @@ func (a *App) buildHealthDashboard(deps monitor.Deps) {
 	}
 	a.healthCollector = healthdash.NewCollector(deps.Cfg, deps.DB, deps.Logger, deps.Health, deps.OS)
 	a.healthView = healthdash.NewView(model.MonitorWidth)
-	a.healthDetailLoader = healthdash.NewDetailLoader(deps.DB, config.CollectTimeout(deps.Cfg))
+	loader := healthdash.NewDetailLoader(deps.DB, config.CollectTimeout(deps.Cfg))
+	loader.SetSQLReplanEnabled(deps.Cfg.GetBool("main.allow_sql_replan", false))
+	a.healthDetailLoader = loader
 	a.healthDetailPatches = make(chan healthDetailPatch, 32)
 	a.healthState = healthViewState{selected: -1}
 }
@@ -207,6 +209,8 @@ func (a *App) startHealthDetail(selection healthdash.Selection) {
 		RepresentativeSessionID:  selection.RepresentativeSessionID,
 		RepresentativeElapsedUS:  selection.RepresentativeElapsedUS,
 		RepresentativeQueryStart: selection.RepresentativeQueryStart,
+		RepresentativeDatabase:   selection.RepresentativeDatabase,
+		RepresentativeUser:       selection.RepresentativeUser,
 		CapturedAt:               selection.CapturedAt,
 	}
 	ctx, cancel := context.WithCancel(context.Background())

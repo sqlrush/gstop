@@ -5,7 +5,7 @@
 # the openGauss Go driver is pure Go.
 set -euo pipefail
 
-VERSION="${1:-v1.6.4}"
+VERSION="${1:-v1.6.6}"
 DATE="$(date +%Y%m%d)"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"

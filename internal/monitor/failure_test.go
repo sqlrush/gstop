@@ -579,7 +579,7 @@ func TestSessionRefreshWithContextLateFailureRetainsPublishedRows(t *testing.T) 
 	oldRaw := []dbconn.Row{{int64(1)}}
 	db := dbconn.New(cfg, logger)
 	m := &SessionMonitor{
-		base:           newBase(sessionName, sessionHeight, Deps{Cfg: cfg, DB: db, Logger: logger}),
+		base:           newBase(sessionName, sessionHeight, Deps{Cfg: cfg, DB: db, Logger: logger, Health: health.New(cfg)}),
 		values:         oldValues,
 		currSessResult: oldRaw,
 		queryContext: func(_ context.Context, query string) []dbconn.Row {

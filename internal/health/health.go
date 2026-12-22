@@ -21,10 +21,12 @@ type Health struct {
 	cfg *config.Config
 	now func() time.Time
 
-	mu           sync.Mutex
-	lastCPUUsage float64
-	lastMemRef   map[string]time.Time
-	lastRefresh  time.Time
+	mu            sync.Mutex
+	lastCPUUsage  float64
+	lastMemRef    map[string]time.Time
+	lastRefresh   time.Time
+	refreshPaused bool
+	pauseStarted  time.Time
 }
 
 // New builds a Health bound to cfg for its thresholds.
@@ -84,7 +86,27 @@ func (h *Health) canRefreshMemoryLocked(key string, now time.Time) bool {
 func (h *Health) UpdateRefreshTime() {
 	h.mu.Lock()
 	h.lastRefresh = h.now()
+	if h.refreshPaused {
+		h.pauseStarted = h.lastRefresh
+	}
 	h.mu.Unlock()
+}
+
+// SetRefreshPaused excludes deliberate UI pauses from the watchdog clock.
+// Time already spent waiting for a stalled collector is not discarded.
+func (h *Health) SetRefreshPaused(paused bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if paused == h.refreshPaused {
+		return
+	}
+	now := h.now()
+	if paused {
+		h.pauseStarted = now
+	} else if !h.lastRefresh.IsZero() {
+		h.lastRefresh = h.lastRefresh.Add(now.Sub(h.pauseStarted))
+	}
+	h.refreshPaused = paused
 }
 
 // ShouldExit reports whether the refresh loop has been silent long enough that
@@ -93,5 +115,5 @@ func (h *Health) UpdateRefreshTime() {
 func (h *Health) ShouldExit() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return !h.lastRefresh.IsZero() && h.now().Sub(h.lastRefresh) >= exitGracePeriod
+	return !h.refreshPaused && !h.lastRefresh.IsZero() && h.now().Sub(h.lastRefresh) >= exitGracePeriod
 }

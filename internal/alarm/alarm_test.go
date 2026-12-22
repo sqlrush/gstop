@@ -1,11 +1,73 @@
 package alarm
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"gstop/internal/config"
 )
+
+func TestStartCreatesPrivateAlarmParent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state", "logs", "alarm.log")
+	a := New(config.FromMap(map[string]any{"alarm": map[string]any{"alarm_file": path}}))
+	if err := a.Start(); err != nil {
+		t.Fatalf("start with missing parent: %v", err)
+	}
+	defer a.Stop()
+	for _, name := range []string{filepath.Dir(path), path} {
+		info, err := os.Stat(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			t.Errorf("new alarm path %s permissions = %v, want private", name, info.Mode())
+		}
+	}
+}
+
+func TestStartPreservesExistingAlarmFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "custom.log")
+	if err := os.WriteFile(path, []byte("previous\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	a := New(config.FromMap(map[string]any{"alarm": map[string]any{"alarm_file": path}}))
+	if err := a.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer a.Stop()
+	if _, err := a.file.WriteString("new\n"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "previous\nnew\n" {
+		t.Fatalf("configured file was not appended: %q", data)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o640 {
+		t.Fatalf("existing permissions changed: %v", info.Mode())
+	}
+}
+
+func TestStartReportsUnusableAlarmParent(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(parent, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(parent, "alarm.log")
+	a := New(config.FromMap(map[string]any{"alarm": map[string]any{"alarm_file": path}}))
+	if err := a.Start(); err == nil || !strings.Contains(err.Error(), path) {
+		t.Fatalf("want actionable alarm path error, got %v", err)
+	}
+}
 
 func testAlarm(t *testing.T) (*Alarm, *time.Time) {
 	t.Helper()

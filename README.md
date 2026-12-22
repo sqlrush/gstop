@@ -1,6 +1,6 @@
 # gstop (Go)
 
-当前版本：**gstop v1.6.4 / gsbench v1.1.8**
+当前版本：**gstop v1.6.6 / gsbench v1.1.8**
 
 GaussDB / openGauss 实时监控与应急诊断终端工具 —— 原 Python 工具
 [gausstop](https://gitee.com/sqlrush/gausstop)（`gstop_ABC_1.4` 分支，作者：吴海存）的
@@ -40,7 +40,7 @@ Go 语言忠实重构。相当于数据库版的 `top`：一屏看清数据库�
 - **GaussDB 查询严格沿用 gstop_ABC_1.4 分支的原版**（生产验证过），是默认与权威形态
 - **openGauss 差异点自动切换到兼容变体**——见 `internal/dbcompat`
 
-除产品级 SQL 语义差异外，gstop v1.6.4 会在首次连接成功后只读检查系统目录，对本地性能视图
+除产品级 SQL 语义差异外，gstop 从 v1.6.4 起会在首次连接成功后只读检查系统目录，对本地性能视图
 做“对象存在 + SELECT 权限 + 必需字段”校验。原有 `GS_*` 视图始终优先；原视图不可用时，
 自动选择字段等价的 `DBE_PERF`、`PV_*` 或 `PG_*` 本地视图。该机制不判断分布式拓扑，
 不使用 `GLOBAL_*` / `SUMMARY_*`，不改变当前节点的指标口径和界面。
@@ -153,23 +153,28 @@ go build -o gsbench ./cmd/gsbench
 ./gsbench version
 
 # 交叉编译目标平台产物（静态二进制 + 配置 + 脚本打包）
-./scripts/build.sh v1.6.4
-#  -> dist/gstop_v1.6.4_linux_arm64_YYYYMMDD.tar.gz
-#  -> dist/gstop_v1.6.4_linux_amd64_YYYYMMDD.tar.gz
+./scripts/build.sh v1.6.6
+#  -> dist/gstop_v1.6.6_linux_arm64_YYYYMMDD.tar.gz
+#  -> dist/gstop_v1.6.6_linux_amd64_YYYYMMDD.tar.gz
 ```
 
 ## 安装与运行
 
 ```bash
 # 解包后
-./scripts/install.sh  # 先校验 v1.6.4 包布局和 SHA-256，再装到 ~/.local/bin
+./scripts/install.sh  # 先校验 v1.6.6 包布局和 SHA-256，再装到 ~/.local/bin
 gstop                 # 前台 TUI
 gstop -u dbadmin -p 12345 -i 5 -l 1   # 指定用户/端口/刷新/落盘间隔
-gstop -d              # 守护模式
+gstop -d -i 3 -l 3    # 守护模式，每 3 秒采集并落盘
 
 # 守护管理
 ./scripts/gstop-manage.sh start|stop|status|check|register|unregister
 ```
+
+安装包的启动脚本默认在 `${XDG_STATE_HOME:-$HOME/.local/state}/gstop` 中写日志，
+可用 `GSTOP_WORK_DIR` 覆盖；配置可用 `GSTOP_CONFIG_FILE` 指定。管理脚本在 Linux 上
+校验本用户、可执行文件、启动时间和参数，仅管理自己启动并记录的进程。它会自动启用数据落盘，
+等新日志写入后才报告启动成功；`GSTOP_ENV_FILE` 可指定数据库环境文件，无须固定用户或 Ruby。
 
 ### 命令行参数
 
@@ -182,6 +187,25 @@ gstop -d              # 守护模式
 | `-d` | 守护模式 | false |
 | `-c` | 指定 gstop.cfg 路径 | 自动查找 |
 
+### 守护模式监控日志
+
+```bash
+./bin/gstop -d -i 1 -l 1 -c configs/gstop.cfg
+```
+
+`-i` 控制采集刷新间隔，`-l` 控制监控数据落盘间隔，单位均为秒。
+v1.6.6 的 `-d` 模式日志只显示时分秒，保留以下 21 个指标，字段以 `|` 分隔，
+每 30 行重复一次表头：
+
+```text
+HH:mm:ss - LOAD|%CPU|%MEM|rkB/s|wkB/s|r_await|w_await|aqu-sz|db%|WTR%|SN|AN|ASC|ASI|IDL|TPS|QPS|P80|P95|XLOG|THREAD
+```
+
+日志写入 `main.persist_file_base_dir`（默认 `logs`），文件名保留完整日期。
+末列 `THREAD` 沿用线程池指标。采集失败、超时、尚未取得样本或成功样本已超过两个采集周期时，
+对应模块写 `--`，避免把历史值当作新采集值。容量、磁盘等可选信息不可用时显示 `N/A`，
+连接数上限未知时显示 `SN/?`。日志轮转失败会保留原文件，同一秒轮转也使用不同文件名。
+
 ### 热键
 
 `r` 实时事件 / `c` 累计事件 / `s` 会话选择 / `m` 内存大盘 / `h` 健康大盘 / `e` 应急面板 / `q` 退出。
@@ -189,9 +213,12 @@ gstop -d              # 守护模式
 
 健康大盘内：方向键滚动，`s` 开关 SQL 光标选择，`p` 查看选中 SQL 的全文和执行计划，
 `r` 立即刷新跨库统计信息/失效索引，`Esc` 从明细返回健康大盘、再返回主监控；`q` 在任何页面
-立即取消明细查询和采集并退出进程。SQL/等待/计划跳变跟随 `main.interval`；`m` 内存大盘
-跟随 `main.mem_interval`（默认 5 秒），每轮刷新全部内存面板；健康大盘的动态内存候选采集
-也跟随 `main.mem_interval`，但仍受 CPU 阈值和 `main.dynamic_mem_interval` 最短间隔保护；
+立即取消明细查询和采集并退出进程。SQL/等待/计划跳变跟随 `main.interval`，每周期只触发一次分析，
+会话、计划跳变和健康统计共享一份 `dbe_perf.statement` 聚合快照。
+`m` 内存大盘每 `main.mem_interval`（默认 5 秒）检查是否需要刷新；内存采集受 CPU 阈值
+（默认 50%）和 `main.dynamic_mem_interval`（默认 60 秒）保护，只有打开内存大盘才查询明细。
+`-d` 跳过不展示的 PGA、动态内存、计划缓存、PRI、运行时长、MBPS 和内存大盘采集；
+未启用应急功能时也不采集会话明细或全量语句统计。
 跨库慢项跟随 `main.health_slow_interval`（默认 300 秒）。
 
 ### CURRENT ACTIVE SQL ELAPSED TOP5
@@ -215,19 +242,20 @@ SQL 健康详情的操作顺序是 `h` → `s` → 方向键选择 Top SQL → `
 PID 和 session ID；详情页先同时校验二者，避免 PID 被复用后误查其他会话。GaussDB 只有在该
 身份校验通过时才调用已验证的 `gs_get_explain`。若原会话已结束，gstop 仅查询最近 60 分钟的
 `statement_history`，并独立尝试按同一 SQL ID 重新定位其他活动会话。openGauss 或历史查询较慢
-时，会并行匹配 gsbench 的场景预检计划缓存，其他安全 SQL 可先显示普通 `EXPLAIN` 估算。
+时，会并行匹配 gsbench 的场景预检计划缓存。默认不重新规划业务 SQL。
 计划按“采集时会话实时计划 > 历史真实计划 > 重新定位会话实时计划 > gsbench 场景预检计划 >
 EXPLAIN 估算计划”的质量顺序升级；低质量的迟到结果不会覆盖高质量结果。
 CPU 历史、ASH 推断、索引和统计信息目录诊断并行渐进更新，任何慢项都不会隐藏已经可用的计划。
 详情标题同时显示 SQL_ID、DATABASE、SCHEMA 和 USER；多值去重排序，Schema 在计划目录诊断
 完成后异步补齐。已经取得真实计划或 gsbench 预检计划时，不再显示普通 EXPLAIN 的绑定变量失败。
 
-普通 `EXPLAIN` 只接受可安全估算的单条非绑定可规划语句（包括
-`SELECT`/`WITH`/`INSERT`/`UPDATE`/`DELETE`/`MERGE`，只生成计划而不执行）；绑定变量、
-多语句 SQL 和 utility 语句会被明确拒绝。
-该限制只针对“临时执行普通 EXPLAIN”的最低优先级来源，不影响实时计划、历史真实计划或
-gsbench 场景预检缓存计划。
-gstop 绝不使用 `EXPLAIN ANALYZE`，绝不执行用户 SQL，也不会执行索引 DDL 或 `ANALYZE`。
+目录诊断连接代表会话所在的数据库；原库、Schema 或临时表身份不明确时停止相关建议。
+只有显式设置 `main.allow_sql_replan = true`、其他来源均无计划、数据库及用户身份可验证且表名
+已限定 Schema 时，健康详情才允许一次普通 `EXPLAIN`，通过独立只读事务执行，预算最多 3 秒。
+绑定变量、多语句 SQL 和 utility 语句不重新规划。估算使用监控连接环境，无法复现原会话所有参数；
+优化器可能在规划期间求值函数，因此只读事务不等于完全隔离业务 SQL 的副作用，生产建议保持默认关闭。
+会话详情的 openGauss 旧入口不再自动执行 EXPLAIN。gstop 不使用 `EXPLAIN ANALYZE`，
+不执行索引 DDL 或 `ANALYZE`。这些限制不影响实时计划、历史真实计划或 gsbench 场景预检缓存计划。
 详情区出现 `loading` 表示该证据仍在加载，`timeout` 表示该独立阶段超过预算，`error` 通常表示
 查询失败、权限不足或版本目录不兼容；这些提示不影响已展示的其他证据。`Esc` 会立即取消当前详情
 并返回，迟到结果不会改写已离开的页面；`q` 是最高优先级退出键。
@@ -245,3 +273,6 @@ go vet ./...
 GaussDB 免密（peer/unix socket）连接：工具不显式指定 host，由部署用户环境
 （`gauss_env_file` 的 `PGHOST` 等）决定，与原版一致。也可在 `gstop.cfg` 的
 `[main]` 段配置 `host` / `sslmode` / `connect_timeout` 覆盖。
+
+监控连接使用 `application_name=gstop`，每条连接的 `statement_timeout` 按
+`main.collect_timeout` 设置，同时对认证、查询和结果读取设置客户端截止时间；不修改数据库全局参数。

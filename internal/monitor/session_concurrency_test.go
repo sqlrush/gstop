@@ -120,6 +120,8 @@ func TestValidatedActiveQueryMatchesWholeSessionTuple(t *testing.T) {
 	row[model.SIdxPID] = int64(11)
 	row[model.SIdxSessionID] = "session-'11"
 	row[model.SIdxSQLID] = int64(22)
+	row[model.SIdxUser] = "operator"
+	row[model.SIdxDatabase] = "business"
 
 	var issued string
 	m := &SessionMonitor{
@@ -136,8 +138,10 @@ func TestValidatedActiveQueryMatchesWholeSessionTuple(t *testing.T) {
 	for _, fragment := range []string{
 		"state = 'active'",
 		"pid = 11",
-		"sessionid::text = 'session-''11'",
+		"sessionid::text = E'session-''11'",
 		"unique_sql_id = 22",
+		"usename = E'operator'",
+		"datname = E'business'",
 	} {
 		if !strings.Contains(issued, fragment) {
 			t.Errorf("validation query missing %q: %s", fragment, issued)
@@ -150,6 +154,8 @@ func TestValidatedActiveQueryRejectsStaleSession(t *testing.T) {
 	row[model.SIdxPID] = int64(11)
 	row[model.SIdxSessionID] = "session-11"
 	row[model.SIdxSQLID] = int64(22)
+	row[model.SIdxUser] = "operator"
+	row[model.SIdxDatabase] = "business"
 	m := &SessionMonitor{
 		queryContext: func(context.Context, string) []dbconn.Row {
 			return []dbconn.Row{}

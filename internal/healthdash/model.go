@@ -45,6 +45,8 @@ type SQLMetric struct {
 	MaxMemoryMB              float64
 	RepresentativePID        int64
 	RepresentativeSessionID  string
+	RepresentativeDatabase   string
+	RepresentativeUser       string
 	RepresentativeElapsedUS  float64
 	RepresentativeQueryStart time.Time
 	CapturedAt               time.Time

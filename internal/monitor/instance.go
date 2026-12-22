@@ -23,7 +23,9 @@ const (
 	instanceHeight = 2
 	instanceConfig = "instance.cfg"
 
-	// getMaxConnectionsSQL is queried once at Init to size the CONNECTION cell.
+	// Failed startup metadata is retried without probing on every refresh.
+	metadataRetryInterval = 30 * time.Second
+	// getMaxConnectionsSQL sizes the CONNECTION cell.
 	getMaxConnectionsSQL = "SHOW max_connections;"
 
 	// snValueIndex is the fixed column holding the SN (total session) count,
@@ -49,7 +51,8 @@ type InstanceMonitor struct {
 
 	values []string
 
-	maxConnections int
+	maxConnections        int
+	lastConnectionAttempt time.Time
 
 	// Per-metric delta caches. These are only ever touched on the single refresh
 	// goroutine, so they need no locking; they mirror the Python tmp_value slots.
@@ -81,7 +84,7 @@ func NewInstanceMonitor(deps Deps) *InstanceMonitor {
 }
 
 // Init lays out the panel, parses instance.cfg, reads max_connections once, and
-// starts the background disk-IO sampler.
+// starts the background disk-IO sampler for the interactive MBPS column.
 func (m *InstanceMonitor) Init(beginX, beginY, width int) {
 	m.base.Init(beginX, beginY, width)
 	if err := m.parseConfig(); err != nil {
@@ -94,7 +97,9 @@ func (m *InstanceMonitor) Init(beginX, beginY, width int) {
 	m.ioRecord = "None"
 	m.initMaxConnections()
 
-	go m.ioRefresher(m.deps.Cfg.GetInt("main.interval", 3))
+	if !m.deps.Cfg.GetBool("main.daemon", false) {
+		go m.ioRefresher(m.deps.Cfg.GetInt("main.interval", 3))
+	}
 }
 
 // parseConfig reads instance.cfg lines of the form
@@ -118,18 +123,33 @@ func (m *InstanceMonitor) parseConfig() error {
 	return nil
 }
 
-// initMaxConnections runs SHOW max_connections once. The Python raised and aborted
-// startup on failure; Init cannot return an error, so we log and leave it at zero,
-// which the CONNECTION cell then guards against dividing by.
+// initMaxConnections makes the startup attempt; refresh retries until the server
+// returns a valid capacity.
 func (m *InstanceMonitor) initMaxConnections() {
-	rows := m.query(context.Background(), getMaxConnectionsSQL)
-	if len(rows) == 0 {
+	m.loadMaxConnections(context.Background())
+}
+
+func (m *InstanceMonitor) loadMaxConnections(ctx context.Context) {
+	rows := m.query(ctx, getMaxConnectionsSQL)
+	if len(rows) != 1 || !rowsHaveWidth(rows, 1) {
 		m.deps.Logger.Error("Failed to get max connections")
 		return
 	}
-	if n, ok := rows[0].Int(0); ok {
+	if n, ok := rows[0].Int(0); ok && n > 0 {
 		m.maxConnections = int(n)
 	}
+}
+
+func (m *InstanceMonitor) retryMaxConnections(ctx context.Context) {
+	if m.maxConnections > 0 {
+		return
+	}
+	now := time.Now()
+	if !m.lastConnectionAttempt.IsZero() && now.Sub(m.lastConnectionAttempt) < metadataRetryInterval {
+		return
+	}
+	m.lastConnectionAttempt = now
+	m.loadMaxConnections(ctx)
 }
 
 // Refresh recomputes every cell for the current cycle. A failed query aborts the
@@ -204,6 +224,10 @@ func (m *InstanceMonitor) refreshCell(ctx context.Context, i int, item string, v
 	case "XLOG(kB/s)":
 		return m.refreshXlog(ctx, i, values)
 	case "CONNECTION(c/m)":
+		m.retryMaxConnections(ctx)
+		if ctx.Err() != nil {
+			return false
+		}
 		m.setConnection(i, values)
 		return true
 	case "THREADPOOL":
@@ -368,6 +392,10 @@ func (m *InstanceMonitor) refreshXlog(ctx context.Context, i int, values []strin
 // setConnection formats the connection-usage cell as "pct%(used/max)".
 func (m *InstanceMonitor) setConnection(i int, values []string) {
 	sn := values[snValueIndex]
+	if m.maxConnections <= 0 {
+		values[i] = "N/A(" + sn + "/?)"
+		return
+	}
 	pct := 0.0
 	if m.maxConnections > 0 {
 		if snf, err := strconv.ParseFloat(strings.TrimSpace(sn), 64); err == nil {

@@ -12,7 +12,7 @@ const confirmPrompt = "Confirm again whether you need to execute the terminate c
 // GetInputNumber reads a non-negative integer, echoing digits at (x, y).
 // Enter confirms, Backspace deletes; non-digits are ignored. An empty entry
 // yields 0. Port of util.get_input_number.
-func GetInputNumber(s *Screen, x, y int) int {
+func GetInputNumber(s *Screen, x, y int, onQuit ...func()) int {
 	input := ""
 	for {
 		k, ok := s.GetKey(BlockForever)
@@ -20,6 +20,11 @@ func GetInputNumber(s *Screen, x, y int) int {
 			continue
 		}
 		switch {
+		case k.IsRune('q'):
+			notifyPromptQuit(onQuit)
+			return 0
+		case k.Kind == KeyEscape:
+			return 0
 		case k.Kind == KeyEnter:
 			n, err := strconv.Atoi(input)
 			if err != nil {
@@ -41,8 +46,29 @@ func GetInputNumber(s *Screen, x, y int) int {
 // TerminateConfirmPassed shows the second-confirmation prompt at (x, y) and
 // returns true only if the user answers 'y' before pressing Enter. Port of
 // util.terminate_confirm_passed.
-func TerminateConfirmPassed(s *Screen, x, y int) bool {
+func TerminateConfirmPassed(s *Screen, x, y int, onQuit ...func()) bool {
+	return TerminateConfirmTarget(s, x, y, "", onQuit...)
+}
+
+// TerminateConfirmTarget includes the frozen session identity above the prompt.
+// q immediately cancels the action and tells the enclosing view to unwind.
+func TerminateConfirmTarget(s *Screen, x, y int, target string, onQuit ...func()) bool {
 	style := model.Style{Pair: model.PairConfirmYellow, Bold: true}
+	_, height := s.Size()
+	lines := 1
+	if target != "" {
+		lines = 2
+	}
+	if y > height-lines {
+		y = height - lines
+	}
+	if y < 0 {
+		y = 0
+	}
+	if target != "" {
+		s.SetString(x, y, target, style)
+		y++
+	}
 	s.SetString(x, y, confirmPrompt, style)
 	s.Show()
 
@@ -52,13 +78,27 @@ func TerminateConfirmPassed(s *Screen, x, y int) bool {
 		if !ok {
 			continue
 		}
-		s.FlushInput()
+		if k.IsRune('q') {
+			notifyPromptQuit(onQuit)
+			return false
+		}
+		if k.Kind == KeyEscape {
+			return false
+		}
 		if k.Kind == KeyEnter {
 			return result
 		}
 		result = k.IsRune('y')
 		s.SetContent(x+len(confirmPrompt), y, echoRune(k), style)
 		s.Show()
+	}
+}
+
+func notifyPromptQuit(callbacks []func()) {
+	for _, callback := range callbacks {
+		if callback != nil {
+			callback()
+		}
 	}
 }
 

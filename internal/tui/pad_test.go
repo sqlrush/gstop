@@ -1,12 +1,34 @@
 package tui
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/gdamore/tcell/v2"
 
 	"gstop/internal/model"
 )
+
+func TestPadVisibilityDuringBackgroundCollection(t *testing.T) {
+	p := NewPad(1, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 1000 {
+			_ = p.Visible()
+			p.Blit(nil, 0, 0)
+		}
+	}()
+	for range 1000 {
+		p.SetVisible(false)
+		p.SetVisible(true)
+	}
+	wg.Wait()
+	if !p.Visible() {
+		t.Fatal("dashboard visibility did not retain the final UI selection")
+	}
+}
 
 func TestPadAddStrRecordsDump(t *testing.T) {
 	p := NewPad(3, 10)

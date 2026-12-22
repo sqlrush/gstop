@@ -35,6 +35,7 @@ func (m *MemoryMonitor) render() {
 	for pi := range m.panels {
 		y = m.drawPanel(pi, m.panels[pi], y)
 	}
+	m.drawRefreshBadgeLocked()
 	m.blit(m.screen)
 }
 

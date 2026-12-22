@@ -5,11 +5,14 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/term"
@@ -25,7 +28,7 @@ import (
 	"gstop/internal/tui"
 )
 
-const version = "v1.6.4"
+const version = "v1.6.6"
 
 func main() {
 	if versionRequested(os.Args[1:]) {
@@ -114,7 +117,14 @@ func run(cfg *config.Config, logger *logging.Logger, runner *oscmd.Runner, confi
 	defer deps.DB.Close()
 
 	if cfg.GetBool("main.daemon", false) {
-		return app.New(deps, nil).RunDaemon()
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		stopSources := context.AfterFunc(ctx, func() {
+			deps.DB.Cancel()
+			runner.Cancel()
+		})
+		defer stopSources()
+		return app.New(deps, nil).RunDaemonContext(ctx)
 	}
 
 	screen, err := tui.NewScreen()

@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gdamore/tcell/v2"
@@ -22,8 +23,9 @@ type Screen struct {
 	events chan tcell.Event
 	done   chan struct{}
 
-	quitMu       sync.RWMutex
-	onGlobalQuit func()
+	quitMu        sync.RWMutex
+	onGlobalQuit  func()
+	quitRequested atomic.Bool
 }
 
 // NewScreen initialises the terminal: raw input, hidden cursor, and a background
@@ -77,7 +79,7 @@ func (s *Screen) SetQuitHandler(fn func()) {
 }
 
 func (s *Screen) notifyQuit(key Key) {
-	if !key.IsRune('q') {
+	if !key.IsRune('q') || !s.quitRequested.CompareAndSwap(false, true) {
 		return
 	}
 	s.quitMu.RLock()
@@ -137,11 +139,16 @@ func (s *Screen) GetKey(timeout time.Duration) (Key, bool) {
 		deadline = timer.C
 	}
 	for {
+		if s.quitRequested.Load() {
+			return Key{Kind: KeyRune, Rune: 'q'}, true
+		}
 		select {
 		case ev := <-s.events:
 			switch e := ev.(type) {
 			case *tcell.EventKey:
-				return mapKey(e), true
+				key := mapKey(e)
+				s.notifyQuit(key)
+				return key, true
 			case *tcell.EventResize:
 				s.scr.Sync()
 				// keep waiting for an actual key
@@ -157,7 +164,10 @@ func (s *Screen) GetKey(timeout time.Duration) (Key, bool) {
 func (s *Screen) FlushInput() {
 	for {
 		select {
-		case <-s.events:
+		case event := <-s.events:
+			if key, ok := event.(*tcell.EventKey); ok {
+				s.notifyQuit(mapKey(key))
+			}
 		default:
 			return
 		}

@@ -17,6 +17,8 @@ type validatedSession struct {
 	SessionID string
 	SQLID     int64
 	Query     string
+	Database  string
+	User      string
 }
 
 type sessionLookupResult struct {
@@ -26,10 +28,11 @@ type sessionLookupResult struct {
 }
 
 type planLookupResult struct {
-	Lines   []string
-	Failed  bool
-	Message string
-	Notices []DiagnosticNotice
+	Lines      []string
+	Failed     bool
+	Message    string
+	Notices    []DiagnosticNotice
+	ScopeKnown bool
 }
 
 func mustRowInt(row dbconn.Row, column int) int64 {
@@ -45,7 +48,7 @@ func (l *DetailLoader) validateSessionResult(
 		(target.RepresentativeSessionID == "" && target.RepresentativeQueryStart.IsZero()) {
 		return sessionLookupResult{}
 	}
-	query := "SELECT pid, sessionid::text, unique_sql_id, query " +
+	query := "SELECT pid, sessionid::text, unique_sql_id, query, datname, usename " +
 		"FROM pg_stat_activity WHERE state = 'active'" +
 		" AND pid = " + strconv.FormatInt(target.RepresentativePID, 10) +
 		" AND unique_sql_id = " + strconv.FormatInt(target.SQLID, 10)
@@ -56,6 +59,12 @@ func (l *DetailLoader) validateSessionResult(
 		query += " AND query_start = " +
 			sqlLiteral(target.RepresentativeQueryStart.Format(time.RFC3339Nano)) +
 			"::timestamptz"
+	}
+	if target.RepresentativeDatabase != "" {
+		query += " AND datname = " + sqlLiteral(target.RepresentativeDatabase)
+	}
+	if target.RepresentativeUser != "" {
+		query += " AND usename = " + sqlLiteral(target.RepresentativeUser)
 	}
 	query += " LIMIT 1;"
 	rows := l.query(ctx, query)
@@ -70,10 +79,18 @@ func (l *DetailLoader) validateSessionResult(
 		SessionID: rows[0].Str(1),
 		SQLID:     mustRowInt(rows[0], 2),
 		Query:     rows[0].Str(3),
+		Database:  rows[0].Str(4),
+		User:      rows[0].Str(5),
 	}
 	found := session.PID == target.RepresentativePID && session.SQLID == target.SQLID
 	if target.RepresentativeSessionID != "" {
 		found = found && session.SessionID == target.RepresentativeSessionID
+	}
+	if target.RepresentativeDatabase != "" {
+		found = found && session.Database == target.RepresentativeDatabase
+	}
+	if target.RepresentativeUser != "" {
+		found = found && session.User == target.RepresentativeUser
 	}
 	return sessionLookupResult{Session: session, Found: found}
 }
@@ -86,9 +103,16 @@ func (l *DetailLoader) relocateSessionResult(
 		return sessionLookupResult{}
 	}
 	id := strconv.FormatInt(sqlID, 10)
-	query := "SELECT pid, sessionid::text, unique_sql_id, query FROM pg_stat_activity " +
-		"WHERE state = 'active' AND unique_sql_id = " + id +
-		" ORDER BY query_start ASC, sessionid::text ASC, pid ASC LIMIT 1;"
+	scope := detailScopeFrom(ctx)
+	query := "SELECT pid, sessionid::text, unique_sql_id, query, datname, usename FROM pg_stat_activity " +
+		"WHERE state = 'active' AND unique_sql_id = " + id
+	if scope.database != "" {
+		query += " AND datname = " + sqlLiteral(scope.database)
+	}
+	if scope.user != "" {
+		query += " AND usename = " + sqlLiteral(scope.user)
+	}
+	query += " ORDER BY query_start ASC, sessionid::text ASC, pid ASC LIMIT 1;"
 	rows := l.query(ctx, query)
 	if rows == nil && ctx.Err() == nil {
 		return sessionLookupResult{Failed: true}
@@ -101,14 +125,24 @@ func (l *DetailLoader) relocateSessionResult(
 		SessionID: rows[0].Str(1),
 		SQLID:     mustRowInt(rows[0], 2),
 		Query:     rows[0].Str(3),
+		Database:  rows[0].Str(4),
+		User:      rows[0].Str(5),
 	}
 	if session.SQLID != sqlID || session.PID == 0 || session.SessionID == "" {
+		return sessionLookupResult{}
+	}
+	if scope.database != "" && session.Database != scope.database {
+		return sessionLookupResult{}
+	}
+	if scope.user != "" && session.User != scope.user {
 		return sessionLookupResult{}
 	}
 	return l.validateSessionResult(ctx, DetailTarget{
 		SQLID:                   sqlID,
 		RepresentativePID:       session.PID,
 		RepresentativeSessionID: session.SessionID,
+		RepresentativeDatabase:  session.Database,
+		RepresentativeUser:      session.User,
 	})
 }
 
@@ -138,8 +172,16 @@ func (l *DetailLoader) loadHistoricalPlanResult(ctx context.Context, sqlID int64
 	query := "SELECT query_plan FROM dbe_perf.statement_history WHERE " +
 		"start_time >= current_timestamp - interval '60 minutes'" +
 		" AND unique_query_id = " + id +
-		" AND query_plan IS NOT NULL AND BTRIM(query_plan) <> ''" +
-		" ORDER BY start_time DESC LIMIT 1;"
+		" AND query_plan IS NOT NULL AND BTRIM(query_plan) <> ''"
+	scope := detailScopeFrom(ctx)
+	scopeKnown := scope.database != "" && columns["db_name"]
+	if scopeKnown {
+		query += " AND db_name = " + sqlLiteral(scope.database)
+	}
+	if scope.user != "" && columns["user_name"] {
+		query += " AND user_name = " + sqlLiteral(scope.user)
+	}
+	query += " ORDER BY start_time DESC LIMIT 1;"
 	rows := l.query(ctx, query)
 	if rows == nil && ctx.Err() == nil {
 		message := "历史执行计划查询失败或无权限"
@@ -148,7 +190,11 @@ func (l *DetailLoader) loadHistoricalPlanResult(ctx context.Context, sqlID int64
 			Notices: []DiagnosticNotice{{Area: "history", Message: message}},
 		}
 	}
-	return planLookupResult{Lines: planLines(rows)}
+	result := planLookupResult{Lines: planLines(rows), ScopeKnown: scopeKnown}
+	if len(result.Lines) > 0 && !scopeKnown {
+		result.Notices = []DiagnosticNotice{{Area: "history", Message: "历史 SQL_ID 计划的来源数据库未确认，仅展示捕获证据，不用于目录建议"}}
+	}
+	return result
 }
 
 func (l *DetailLoader) loadCachedWorkloadPlanResult(
@@ -206,6 +252,9 @@ LIMIT 32;`)
 func (l *DetailLoader) runtimePlanResult(ctx context.Context, session validatedSession) ([]string, bool) {
 	if session.PID == 0 || !dbcompat.SupportsGsGetExplain(l.db.Kind()) {
 		return nil, false
+	}
+	if session.Database != "" {
+		ctx = context.WithValue(ctx, detailScopeKey{}, detailScope{database: session.Database, user: session.User})
 	}
 	rows := l.query(ctx, fmt.Sprintf("SELECT * FROM gs_get_explain(%d);", session.PID))
 	return planLines(rows), rows == nil && ctx.Err() == nil

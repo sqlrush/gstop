@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sync"
 
 	"gstop/internal/dbcompat"
 )
@@ -38,7 +39,9 @@ ORDER BY n.nspname, c.relname, a.attnum`
 // ensureViewCompatibility performs one successful discovery per DB. Failures
 // stay retryable and do not affect transport health.
 func (d *DB) ensureViewCompatibility(ctx context.Context, pool *sql.DB) {
-	d.viewProfileMu.Lock()
+	if !d.viewProfileMu.Lock(ctx) {
+		return
+	}
 	defer d.viewProfileMu.Unlock()
 
 	d.mu.Lock()
@@ -82,6 +85,29 @@ func (d *DB) ensureViewCompatibility(ctx context.Context, pool *sql.DB) {
 		)
 	}
 }
+
+// contextMutex is a lazily initialized gate for discovery work that may wait
+// on the network. A short-deadline caller must not inherit a previous caller's
+// longer collection budget merely by waiting for its catalog probe.
+type contextMutex struct {
+	once sync.Once
+	gate chan struct{}
+}
+
+func (m *contextMutex) Lock(ctx context.Context) bool {
+	m.once.Do(func() { m.gate = make(chan struct{}, 1) })
+	if ctx.Err() != nil {
+		return false
+	}
+	select {
+	case m.gate <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (m *contextMutex) Unlock() { <-m.gate }
 
 func scanViewRelations(rows *sql.Rows) ([]dbcompat.Relation, error) {
 	defer rows.Close()

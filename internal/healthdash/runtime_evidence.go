@@ -177,9 +177,14 @@ func (l *DetailLoader) collectCPUEvidenceResult(
 			Area: "cpu", Message: "statement_history 缺少 CPU 时间所需字段或当前用户不可见",
 		}}}
 	}
+	databaseFilter, scoped := evidenceDatabasePredicate(columns, detailScopeFrom(ctx).database)
+	if !scoped {
+		return cpuEvidenceResult{Notices: []DiagnosticNotice{{Area: "cpu", Message: "CPU 历史缺少目标数据库身份字段，未混用其他库的 SQL_ID 证据"}}}
+	}
 	query := "SELECT start_time, cpu_time, db_time FROM dbe_perf.statement_history " +
 		"WHERE start_time >= current_timestamp - interval '60 minutes'" +
 		" AND unique_query_id = " + strconv.FormatInt(sqlID, 10) +
+		databaseFilter +
 		" ORDER BY start_time DESC LIMIT 20;"
 	rows := l.query(ctx, query)
 	if rows == nil && ctx.Err() == nil {
@@ -244,7 +249,7 @@ func (l *DetailLoader) collectASHEvidenceResult(
 	ctx context.Context,
 	sqlID int64,
 ) ashEvidenceResult {
-	var source, sqlIDColumn string
+	var source, sqlIDColumn, databaseFilter string
 	for _, candidate := range ashCandidates {
 		columns, probeFailed := l.probeColumnsResult(ctx, candidate.Schema, candidate.Relation)
 		if ctx.Err() != nil {
@@ -261,6 +266,10 @@ func (l *DetailLoader) collectASHEvidenceResult(
 		if !containsColumns(columns, "sample_time", "state", "event", "wait_status") {
 			continue
 		}
+		filter, scoped := evidenceDatabasePredicate(columns, detailScopeFrom(ctx).database)
+		if !scoped {
+			continue
+		}
 		switch {
 		case columns["unique_query_id"]:
 			sqlIDColumn = "unique_query_id"
@@ -270,6 +279,7 @@ func (l *DetailLoader) collectASHEvidenceResult(
 			continue
 		}
 		source = candidate.Schema + "." + candidate.Relation
+		databaseFilter = filter
 		break
 	}
 	if source == "" {
@@ -282,6 +292,7 @@ func (l *DetailLoader) collectASHEvidenceResult(
 	query := "SELECT sample_time, state, event, wait_status FROM " + source +
 		" WHERE sample_time >= current_timestamp - interval '15 minutes'" +
 		" AND " + sqlIDColumn + " = " + strconv.FormatInt(sqlID, 10) +
+		databaseFilter +
 		" ORDER BY sample_time DESC;"
 	rows := l.query(ctx, query)
 	if rows == nil && ctx.Err() == nil {
