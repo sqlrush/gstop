@@ -1,247 +1,214 @@
-# gstop (Go)
+**Table of Contents**
 
-当前版本：**gstop v1.6.4 / gsbench v1.1.8**
+- [gausstop](#gausstop)
+  - [工具特点](#工具特点)
+  - [监控项](#监控项)
+- [使用方法](#使用方法)
+  - [Linux/Kylin](#Linux/Kylin)
+  - [参数选项列表](#参数选项列表)
+- [适配版本](#适配版本)
+- [已验证的组件包版本](#已验证的组件包版本)
+- [常见问题](#常见问题)
 
-GaussDB / openGauss 实时监控与应急诊断终端工具 —— 原 Python 工具
-[gausstop](https://gitee.com/sqlrush/gausstop)（`gstop_ABC_1.4` 分支，作者：吴海存）的
-Go 语言忠实重构。相当于数据库版的 `top`：一屏看清数据库、实例、操作系统、等待事件、
-会话，并提供一键应急处置。
+<!-- markdown-toc end -->
 
-适配：麒麟 v10 / aarch64（也支持 x86_64），GaussDB 503.1 / 505.1 / 505.2.1 集中式。
+作者：吴海存
 
-## 功能
+# gausstop
 
-- **监控大盘**（3s 刷新）：
-  - 数据库：版本 / 用户 / 运行时长 / 主节点 / 动态内存 / 计划缓存 / 繁忙度 db% / 等待占比 WTR%
-  - 实例：会话数(SN/AN/ASC/ASI/IDL) / MBPS / TPS / QPS / P80 / P95 / XLOG / 连接率 / 线程池
-  - 操作系统：LOAD / %CPU / %MEM / IO 读写次数·吞吐·延迟·队列长度（源自 /proc、iostat、pidstat）
-  - 等待事件：TOP 事件，实时(`r`)/累计(`c`) 两种模式
-  - 会话：SPID/USR/PROG/PGA/SQLID/SQL/OPN/BLOCKER/E-T/STA/STE/EVENT/SParse/BLK
-  - 内存大盘（`m`）：进程/动态/共享内存概要 + 会话/线程内存 TOP 榜
-- **健康大盘**（`h`）：实例全部 SQL 单次平均耗时 TOP5、启动后执行次数增量 TOP5、活跃 SQL
-  动态内存 TOP5、启动后计划跳变、跨用户库 ANALYZE 历史与失效索引、启动后等待事件 TOP5
-  和独立 DB CPU；支持滚动、SQL 光标选择、完整 SQL/执行计划明细和慢项手动刷新
-- **会话管理**（`s`）：方向键选择、翻页、按耗时/内存/事件排序、阻塞标记(H/W/H&W)+死锁检测、
-  详情面板(`p`：SQL全文/执行计划/双向阻塞树)、一键查杀单个(`k`)或同 SQLID 全部(`K`)
-- **一键应急**（`e`）：9 种场景自动检测+处置 —— 执行计划跳变、CPU满、IO满、内存满、
-  线程池满、连接数满、慢SQL、性能抖动、巡检（8 检查项）
-- **持久化**：监控数据落盘（定宽`|`分隔 + gzip 滚动）、应急快照（屏幕文本 + 会话CSV）、
-  告警写本地文件（连续触发+抑制去重）
-- **守护 & 自愈**：`-d` 后台模式；刷新线程 5 分钟无心跳自动退出等待外部拉起；
-  配套 crontab 健康检查脚本
-- **安全**：默认硬关闭一切查杀能力（`support_terminate` / `support_emergency_command`），
-  需显式开启；查杀 SQL bigint 校验 + 用户名白名单校验防注入
+gausstop是一个监控GaussDB实时状态的工具，该工具基于python3.x编写。
 
-## GaussDB / openGauss 自适应
+它可以反映数据库以及所在OS的基础信息、负载、等待事件等，帮助运维人员获取数据库中的TOP等待事件以及TOP SQL，并打印SQL的执行计划。
 
-工具**运行时探测**连接的是 GaussDB（商用）还是 openGauss（开源，含 MogDB/Vastbase 等衍生版），
-对二者视图/函数差异**自动路由**，用户无需感知：
+gausstop目前包含以下监控模块:
 
-- **GaussDB 查询严格沿用 gstop_ABC_1.4 分支的原版**（生产验证过），是默认与权威形态
-- **openGauss 差异点自动切换到兼容变体**——见 `internal/dbcompat`
+- 数据库监控: 根据db.cfg文件中定义的监控项，获取数据库版本、运行时长、会话数、内存使用等信息。
+- 实例监控: 根据instance.cfg文件中定义的监控项，获取数据库会话数、活跃会话数、空闲会话数等信息。
+- 操作系统监控: 根据operating_system.cfg文件中定义的监控项，获取OS负载、CPU使用率、内存使用率等。
+- 事件监控: 根据event.cfg文件中定义的监控项，获取TOP事件，等待次数、平均等待时间等。
+- 会话监控: 根据session.cfg文件中定义的监控项，获取会话的状态、SQLID等。
 
-除产品级 SQL 语义差异外，gstop v1.6.4 会在首次连接成功后只读检查系统目录，对本地性能视图
-做“对象存在 + SELECT 权限 + 必需字段”校验。原有 `GS_*` 视图始终优先；原视图不可用时，
-自动选择字段等价的 `DBE_PERF`、`PV_*` 或 `PG_*` 本地视图。该机制不判断分布式拓扑，
-不使用 `GLOBAL_*` / `SUMMARY_*`，不改变当前节点的指标口径和界面。
+## 工具特点
 
-产品级 SQL 差异如下：
+- 工具使用者可以根据自己所需，便捷地在配置文件中配置监控项以及监控方法
+- 可每隔x秒刷新监控数据（x为用户输入）
+- 数据库常见故障场景的检测和一键应急
 
-| 差异 | GaussDB | openGauss | 处理 |
-|---|---|---|---|
-| 会话查询 BLOCKER 的 CASE 类型 | `ELSE (SELECT pid ...)` | openGauss 强制 CASE 分支同型 → `pid::text` | 按类型自动选变体 |
-| 运行时执行计划 | `gs_get_explain(pid)`（运行线程实时计划） | 无此函数 | og 优先历史计划；gsbench SQL 可回退到场景预检缓存，其他安全 SQL 再用普通 `EXPLAIN` 估算 |
+## 监控项
 
-本地视图兼容范围如下：
+### 数据库监控
 
-| 逻辑数据源 | 原视图（优先） | 等价候选 |
-|---|---|---|
-| 实例时间 | `GS_INSTANCE_TIME` | `DBE_PERF.INSTANCE_TIME`、`PV_INSTANCE_TIME` |
-| 实例总内存 | `GS_TOTAL_MEMORY_DETAIL` | `PV_TOTAL_MEMORY_DETAIL` |
-| 会话内存明细 | `GS_SESSION_MEMORY_DETAIL` | `DBE_PERF.SESSION_MEMORY_DETAIL`、`PV_SESSION_MEMORY_DETAIL` |
-| 共享内存明细 | `GS_SHARED_MEMORY_DETAIL` | `DBE_PERF.SHARED_MEMORY_DETAIL`、`PG_SHARED_MEMORY_DETAIL` |
-| 会话内存上下文 | `GS_SESSION_MEMORY_CONTEXT` | `PV_SESSION_MEMORY_CONTEXT` |
-| 线程内存上下文 | `GS_THREAD_MEMORY_CONTEXT` | `PV_THREAD_MEMORY_CONTEXT` |
+- 数据库版本: 形似503.1.0.SPCXXX GaussDB;
+- 当前工具登录数据库的用户名;
+- 当前时间: 格式为yyyy-mm-dd hh:mm:ss;
+- 数据库进程运行时长(d): 格式为d-hh:mm:ss;
+- 数据库集群主节点(PRI);
+- 动态内存总用量(dyn): 数据库内各会话使用的动态内存总和;
+- 计划缓存总用量(pcache): 数据库内各会话使用的计划缓存总和;
+- 数据库繁忙度(db%): DB占用的CPU时间除以系统总CPU时间占比;
+- 等待时间占比(WTR%): DB上的非CPU时间除以总DB时间占比;
 
-选择结果在进程内缓存；视图探测失败可重试且不会把共享数据库连接误判为断开。
+### 实例监控
 
-## 与原版的差异
+- SN: 当前连接数据库的会话数
+- AN: 当前非空闲等待的会话数
+- ASC: 正在执行SQL的活跃会话数
+- ASI: 正在等待IO的活跃会话数
+- IDL: 处于空闲等待的会话数
+- MBPS: 数据库进程的IO读写量
+- TPS: 数据库当前TPS
+- QPS: 数据库当前QPS，该统计项不包含用户执行的SET语句以及执行的存储过程
+- P80: 数据库最近10秒SQL的P80时延
+- P95: 数据库最近10秒SQL的P95时延
+- XLOG(kB/s): XLOG生成速率
+- CONNECTION(c/m): 连接数使用率，括号中的C表示当前连接数，M表示最大连接数
+- THREADPOOL: 线程池使用率
 
-- **数据库驱动**：用 openGauss 官方 Go 驱动
-  [`gitcode.com/opengauss/openGauss-connector-go-pq`](https://gitcode.com/opengauss/openGauss-connector-go-pq)
-  （lib/pq 分支，支持 openGauss SHA256 认证），与原 psycopg2+libpq 语义一致。
-  **好处**：纯 Go，产物是单个静态二进制，无需 Python / rpm / libpq。
-- **TUI**：用 [`tcell`](https://github.com/gdamore/tcell) 复刻 curses 的 pad/绝对定位/颜色对模型。
-- 一处 bug 修复：应急基类 `analyze_session` 的表名正则原为无捕获组却读 `group(1)`（会抛异常），
-  按意图改为捕获组使 ANALYZE 建议生效（见 `internal/emergency/base.go`）。
+### 操作系统监控
 
-## 目录结构
+- CPU使用率(%CPU): 当前节点上操作系统CPU使用率;
+- 系统负载(LOAD): 节点上操作系统最近一分钟负载;
+- %MEM: 当前节点内存使用率
+- r/s: 每秒IO读取次数
+- w/s: 每秒IO写入次数
+- rkB/s: 每秒IO读取大小（单位：kB）
+- wkB/s: 每秒IO写入大小（单位：kB）
+- r_await: 平均每次读请求等待时间（单位：毫秒）
+- w_await: 平均每次写请求等待时间（单位：毫秒）
+- r_asize(kB): 平均每次读IO大小（单位：kB）
+- w_asize(kB): 平均每次写IO大小（单位：kB）
+- aqu-sz: 磁盘请求队列的平均长度
 
-```
-cmd/gstop/            入口：CLI、单例限流、密码、启动 TUI/daemon
-internal/
-  config/             gstop.cfg INI 解析（嵌套 section、类型推断、args 合并）
-  dbcompat/           GaussDB/openGauss 类型探测 + 查询变体路由（自适应兼容）
-  logging/            RotatingFile 日志
-  alarm/              告警去重 + 写文件
-  dbconn/             openGauss 连接 + 重连节流 + 探活；query/noreturn/多用户库执行
-  oscmd/              shell 命令执行（一次性 + 后台）
-  health/             CPU/内存刷新节流 + 心跳/退出判定
-  healthdash/         健康统计聚合 + 分级刷新 + 跨库检查 + SQL/计划详情页
-  timing/             慢日志 + panic 恢复计时
-  model/              Style/Surface、DumpData、SQL 终结模板、SessionRow、DBInfo
-  tui/                Pad(离屏缓冲) + 颜色 + Screen(tcell) + 输入助手
-  monitor/            base + db/instance/operating_system/event/session/memory
-  emergency/          base + 调度 + 9 场景 + MemPersist + 快照落盘
-  persist/            监控数据落盘(gzip 滚动)
-  app/                主循环 + 可暂停刷新线程 + 键位状态机(s/m/h/e 子模式)
-configs/              gstop.cfg + monitor/*.cfg
-scripts/              build / install / run / gstop-manage
-cmd/gsbench/          独立压测工具入口
-internal/gsbench/     自动造数、场景引擎、闭环升压、恢复日志、状态与清理
-docs/gsbench/         gsbench 操作手册
-```
+### 事件监控
 
-## gsbench 压测与故障场景生成器
+- EVENT(RT/C): 等待事件的名称，RT表示实时数据，C表示累积数据
+- TOTAL WAITS: 等待事件在统计周期内出现的次数
+- TIME(us): 等待事件在统计周期内的耗时（单位：微秒）
+- AVG(us): 等待事件的平均单次耗时（单位：微秒）
+- PCT: 等待事件的耗时占总耗时的比例
+- WAIT_CLASS: 等待事件所属的类别
 
-仓库同时提供独立的 `gsbench`。作者：WangYingJie <sqlrush@gmail.com>。
+### 会话监控
 
-它能自动生成基准 schema 和数据，并模拟 TP/AP/混合 CPU、连接池、线程池、动态内存、
-六种独立执行计划跳变、锁堆积和 vacuum 性能问题。所有敏感变更先写恢复日志；支持
-`doctor/init/run/status/stop/restore/cleanup` 生命周期与管理员/普通用户双路径。
+- SPID: 后台线程ID
+- USR: 登录该后台的用户名
+- PROG: 连接到该后台的应用名（application name），用于区分不同的作业程序
+- PGA(m): 后台线程的动态内存使用量
+- SQLID: sql语句对应的unique sql id
+- SQL: sql语句文本
+- OPN: sql语句对应的操作类型
+- BLOCKER: 阻塞当前会话的后台线程ID，如果没有则为None
+- E/T(ms): 当前sql语句的耗时（单位：毫秒）
+- STA: 当前会话状态
+- STE: 后台线程状态（"ON CPU" "USR I/O" "WAITING"）
+- EVENT: 后台线程上报的等待事件
+- SParse: sql语句的软解析率
+- BLK: 会话的阻塞状态（"H"表示锁占有者 "W"表示锁等待者 "H&W"表示两者都是）
 
-gsbench v1.1.8 将产品/拓扑、容量、数据、元数据和执行计划检查全部改为告警：不自动优化，
-不使用人工策略上限阻挡场景。真实 SQL、连接或故障注入错误只使当前场景失败，后续场景继续。
-`restore` 展示所有场景恢复 DDL/DML，`run 601-606 recover` 只展示对应场景；两者都不执行。
-未显式指定索引方法时，`btree` 与 Ustore 的 `ubtree` 兼容。
+# 使用方法
 
-场景 2/3 的 AP 慢 SQL默认只输入 100 万事实表行，CPU 目标为 70%；独立 AP 最大并发
-8，混合场景总并发最大 20、AP 最大 4。AP 不设单 SQL超时，run 结束时通过取消并关闭
-当前 run 的 tagged connections 强制终止。
+## Linux/Kylin
 
-完整配置和安全说明见 [docs/gsbench/README.md](docs/gsbench/README.md)。
+**安装（当前仅支持ARM）：**
+安装前用户需要手动确认python3是否已安装且环境变量设置完成，若未完成该步骤需要用户手动完成。可通过如下命令检查：
 
-常用原生命令：
-
-```bash
-export GSBENCH_CONFIG=/absolute/path/to/configs/gsbench.cfg
-export GSBENCH_PASSWORD='数据库密码'
-
-./gsbench doctor
-./gsbench init --profile quick
-./gsbench init --size 100GB
-./gsbench run -s 101,102 -d 5m
-./gsbench run 401 --percent 90 -d 2m
-./gsbench run 601 recover
-./gsbench restore
+``` shell
+python3 --version
+pip3 --version
 ```
 
-`-s` 等价于 `--scenario`，`-d` 等价于 `--duration`；场景使用三位编号、别名或完整名称。计划跳变慢 SQL 使用固定字面量且数据由 `init` 生成。`-c/--config` 保留兼容。
+如果正常打印版本信息则已配置完成，若报错则未配置。
 
-`init --size` 可直接指定任意可解析的正数初始化目标（例如 `100GB`、`1.5TB`、`4TB`），
-优先级高于 `data.max_size_gb` 和 profile 默认值。实际压测的所有可规划业务 SQL 均以完整
-字面量发送，不携带绑定实参；数据库累计视图把常量归一化为 `?` 只是展示行为。
+使用数据库集群用户身份（一般是Ruby）进入gausstop文件路径，执行sh gstop_install.sh进行gausstop的安装。该脚本会检查工具所需依赖的库是否已安装，若缺失，会使用工具包中自带的库进行安装。对于工具依赖的操作系统命令，如：pidstat、iostat、pgrep等，如果环境缺失则会安装报错，需要配置yum源手动安装。
 
-## 构建
+当安装脚本输出Install finished后，安装完成。
 
-```bash
-# 本地构建
-go build ./...
+**运行：**
+切换数据库安装用户（一般为Ruby），执行gstop命令，即可运行本工具。
 
-# gsbench
-go build -o gsbench ./cmd/gsbench
-./gsbench version
-
-# 交叉编译目标平台产物（静态二进制 + 配置 + 脚本打包）
-./scripts/build.sh v1.6.4
-#  -> dist/gstop_v1.6.4_linux_arm64_YYYYMMDD.tar.gz
-#  -> dist/gstop_v1.6.4_linux_amd64_YYYYMMDD.tar.gz
+``` shell
+su - Ruby
+gstop
 ```
 
-## 安装与运行
+**工具当前支持的命令行参数有：**
 
-```bash
-# 解包后
-./scripts/install.sh  # 先校验 v1.6.4 包布局和 SHA-256，再装到 ~/.local/bin
-gstop                 # 前台 TUI
-gstop -u dbadmin -p 12345 -i 5 -l 1   # 指定用户/端口/刷新/落盘间隔
-gstop -d              # 守护模式
+| *Option*          | *Description*                                                | *Default value* |
+| ----------------- | ------------------------------------------------------------ | --------------- |
+| -i  --interval    | 监控数据刷新间隔                                             | 3               |
+| -u --user         | 免密连接数据库使用的用户名，一般为部署数据库的用户           | rdsAdmin        |
+| -p --port         | 免密连接数据库使用的端口号，可通过cm_ctl query -Cvdip获取到DN端口号 | 8000            |
+| -l --log_interval | 监控数据持久化功能的刷新间隔，为0表示不开启监控数据持久化功能 | 0               |
+| -d --daemon       | 加上这个参数后，gstop会以守护进程模式运行，不占用终端        | None            |
 
-# 守护管理
-./scripts/gstop-manage.sh start|stop|status|check|register|unregister
+**当前支持的短命令：**
+
+| *Cmd* | *Description*                  |
+|-------|--------------------------------|
+| **r** | 以实时方式展示事件监控数据                  |
+| **c** | 以累计方式展示事件监控数据                  |
+| **m** | 切换到内存监控大盘，在内存监控大盘界面可以执行的命令见下表|
+| **s** | 进入阻塞模式的会话选择状态，需配合下面短命令使用|
+|       | **方向键**：通过键盘方向键逐行移动选择会话|
+|       | **n**：向下翻页                     |
+|       | **N**：向上翻页                     |
+|       | **t**：以会话执行的SQL语句耗时进行排序展示会话数据|
+|       | **m**：以会话的内存占用进行排序展示会话数据|
+|       | **e**：以会话的等待事件进行排序展示会话数据|
+|       | **k**：一键终结当前选择的会话（需要进行二次确认）|
+|       | **K**：一键终结和当前会话SQL ID相同的所有会话（需要进行二次确认）|
+|       | **p**：展示会话详细信息以及各类会话查杀（SQL ID、SQL文本、客户端信息、执行计划、阻塞树等）|
+|       | **q**：退出会话选择状态|
+| **e** | 进入阻塞模式的应急预案选择状态，需配合下面短命令使用|
+|       | **方向键**：通过键盘方向键逐行移动选择内容|
+|       | 详细的短命令清单见下表，不同的应急场景都有独立的短命令|
+| **q** | 退出工具|
+
+**内存监控大盘支持的短命令：**
+
+| *CMD*   | *Description*                                  |
+| ----- | ------------------------------------------------ |
+| **m** | 进入会话或者线程的选择状态，需配合下面短命令使用  |
+|       | **方向键**：通过键盘方向键逐行移动选择会话       |
+|       | **k**：一键终结当前选择的会话（需要进行二次确认） |
+| **q** | 退出内存监控大盘                               |
+
+**应急预案短命令：**
+
+| 应急预案场景 | *CMD* | *Description*                  |
+| ------------ | ----- | ------------------------------ |
+| 执行计划跳变 | **k** | 分批查杀发生执行计划跳变的会话（需要进行二次确认）|
+| CPU满 | **k** | 进入二级菜单选择状态，根据不同的命令查杀会话 |
+| IO满  | **k** | 进入二级菜单选择状态，根据不同的命令查杀会话 |
+| 线程池满 | **k** | 进入二级菜单选择状态，根据不同的命令查杀会话 |
+| 连接数满  | **k** | 进入二级菜单选择状态，根据不同的命令查杀会话 |
+
+# 适配版本
+
+- 麒麟v10操作系统
+
+- GaussDB 503.1/505.1/505.2.1 集中式
+
+# 已验证的组件包版本
+
+- postgresql-devel: 10.5
+
+- psycopg2_binary: 2.8.4, 2.9.9
+
+- python-devel: 3.7.9
+
+  以上安装组件包对高斯数据库无影响。
+
+# 常见问题
+
+- 报错undefined symbol: PQconninfo:
+修改当前session的环境变量：
+``` shell
+export LD_LIBRARY_PATH=/usr/lib64/:$LD_LIBRARY_PATH
 ```
-
-### 命令行参数
-
-| 参数 | 含义 | 默认 |
-|---|---|---|
-| `-i` | 屏幕刷新间隔(秒) | 3 |
-| `-l` | 数据落盘间隔(秒)，0=关闭 | 0 |
-| `-u` | 数据库用户 | rdsAdmin |
-| `-p` | 数据库端口 | 8000 |
-| `-d` | 守护模式 | false |
-| `-c` | 指定 gstop.cfg 路径 | 自动查找 |
-
-### 热键
-
-`r` 实时事件 / `c` 累计事件 / `s` 会话选择 / `m` 内存大盘 / `h` 健康大盘 / `e` 应急面板 / `q` 退出。
-子模式内：方向键移动、`n`/`N` 翻页、`t`/`m`/`e` 排序、`k`/`K` 查杀、`p` 详情。
-
-健康大盘内：方向键滚动，`s` 开关 SQL 光标选择，`p` 查看选中 SQL 的全文和执行计划，
-`r` 立即刷新跨库统计信息/失效索引，`Esc` 从明细返回健康大盘、再返回主监控；`q` 在任何页面
-立即取消明细查询和采集并退出进程。SQL/等待/计划跳变跟随 `main.interval`；`m` 内存大盘
-跟随 `main.mem_interval`（默认 5 秒），每轮刷新全部内存面板；健康大盘的动态内存候选采集
-也跟随 `main.mem_interval`，但仍受 CPU 阈值和 `main.dynamic_mem_interval` 最短间隔保护；
-跨库慢项跟随 `main.health_slow_interval`（默认 300 秒）。
-
-### CURRENT ACTIVE SQL ELAPSED TOP5
-
-`MAX_ELAPSED` 是该 SQL ID 当前活跃会话中运行时间最长的一条；`SESSIONS` 是该 SQL ID 当前的并发活跃会话数。
-
-### AVG ELAPSED SINCE GSTOP TOP5 SQL
-
-`CALLS` 是本次 gstop 进程建立首个成功基线后完成的执行次数，`ACTIVE` 是当前正在运行的会话数。
-`AVG_ELAPSED` 将启动后已完成 SQL 的数据库时间增量与活跃 SQL 的完整已运行时间相加，再除以
-`CALLS + ACTIVE`。启动前已完成、且启动后未再执行的旧 SQL 不进入排名；启动前已经开始且当前仍在
-运行的 SQL，按 `query_start` 至采集时刻的完整运行时间计入。
-
-`main.collect_timeout = 30` 是单个采集模块一次操作的最长预算，不是大盘等待 30 秒才展示。
-常驻（resident）模块彼此独立刷新：快速模块完成后立即发布；慢模块刷新期间继续显示该模块
-上一次成功值并标记 `[R]`。`[T]` 表示最近一次尝试超过 30 秒，`[E]` 表示最近一次尝试失败，
-`[L]` 表示该模块尚无任何成功样本。某模块超时或失败不会清空其成功快照、阻塞其他模块或推进
-该模块的差值/平均值基线。
-
-SQL 健康详情的操作顺序是 `h` → `s` → 方向键选择 Top SQL → `p`。Top SQL 行会携带采集时的
-PID 和 session ID；详情页先同时校验二者，避免 PID 被复用后误查其他会话。GaussDB 只有在该
-身份校验通过时才调用已验证的 `gs_get_explain`。若原会话已结束，gstop 仅查询最近 60 分钟的
-`statement_history`，并独立尝试按同一 SQL ID 重新定位其他活动会话。openGauss 或历史查询较慢
-时，会并行匹配 gsbench 的场景预检计划缓存，其他安全 SQL 可先显示普通 `EXPLAIN` 估算。
-计划按“采集时会话实时计划 > 历史真实计划 > 重新定位会话实时计划 > gsbench 场景预检计划 >
-EXPLAIN 估算计划”的质量顺序升级；低质量的迟到结果不会覆盖高质量结果。
-CPU 历史、ASH 推断、索引和统计信息目录诊断并行渐进更新，任何慢项都不会隐藏已经可用的计划。
-详情标题同时显示 SQL_ID、DATABASE、SCHEMA 和 USER；多值去重排序，Schema 在计划目录诊断
-完成后异步补齐。已经取得真实计划或 gsbench 预检计划时，不再显示普通 EXPLAIN 的绑定变量失败。
-
-普通 `EXPLAIN` 只接受可安全估算的单条非绑定可规划语句（包括
-`SELECT`/`WITH`/`INSERT`/`UPDATE`/`DELETE`/`MERGE`，只生成计划而不执行）；绑定变量、
-多语句 SQL 和 utility 语句会被明确拒绝。
-该限制只针对“临时执行普通 EXPLAIN”的最低优先级来源，不影响实时计划、历史真实计划或
-gsbench 场景预检缓存计划。
-gstop 绝不使用 `EXPLAIN ANALYZE`，绝不执行用户 SQL，也不会执行索引 DDL 或 `ANALYZE`。
-详情区出现 `loading` 表示该证据仍在加载，`timeout` 表示该独立阶段超过预算，`error` 通常表示
-查询失败、权限不足或版本目录不兼容；这些提示不影响已展示的其他证据。`Esc` 会立即取消当前详情
-并返回，迟到结果不会改写已离开的页面；`q` 是最高优先级退出键。
-
-## 测试
-
-```bash
-go test ./internal/...            # 单元测试
-go test -race ./internal/...      # 竞态检测（需 CGO）
-go vet ./...
+- 报错psycopg2.OperationalError: could not connect to server: No such file or directory
+重新加载数据库环境变量，并确认数据库用户是否免密，端口号是否正确
+``` shell
+source gauss_env_file
+cat gstop.conf 
 ```
-
-## 连接说明
-
-GaussDB 免密（peer/unix socket）连接：工具不显式指定 host，由部署用户环境
-（`gauss_env_file` 的 `PGHOST` 等）决定，与原版一致。也可在 `gstop.cfg` 的
-`[main]` 段配置 `host` / `sslmode` / `connect_timeout` 覆盖。
